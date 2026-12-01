@@ -53,7 +53,7 @@ export function ProductBuy({ product: p, phone, whatsapp }: { product: Product; 
           <div className="mb-2 text-sm font-medium text-gray-600">{o.title}: <span className="text-ink">{sel[o.title]}</span></div>
           <div className="flex flex-wrap gap-2">{o.values.map((val) => (
             <button key={val} onClick={() => setSel({ ...sel, [o.title]: val })}
-              className={`rounded-lg border px-4 py-2 text-sm font-medium transition-colors ${sel[o.title] === val ? 'border-gray-900 bg-gray-900 text-white' : 'border-line bg-white hover:border-gray-900'} ${possible(o.title, val) ? '' : 'text-gray-400 line-through'}`}>{val}</button>))}</div>
+              className={`rounded-lg border px-4 py-2 text-sm font-medium transition-colors ${sel[o.title] === val ? 'border-secondary bg-secondary text-secondary-fg' : 'border-line bg-white hover:border-secondary'} ${possible(o.title, val) ? '' : 'text-gray-400 line-through'}`}>{val}</button>))}</div>
         </div>
       ))}
       <div className="flex items-center justify-between">
@@ -70,7 +70,7 @@ export function ProductBuy({ product: p, phone, whatsapp }: { product: Product; 
             : p.is_made_to_order ? <span className="font-medium text-amber-700">Made to order</span>
             : !inStock ? <span className="font-medium text-red-600">Out of stock</span>
             : variant.available !== null && variant.available <= 5 ? <span className="font-medium text-amber-700">Only {variant.available} left</span>
-            : <span className="font-medium text-emerald-600">In stock</span>}
+            : <span className="font-medium text-brand-ink">In stock</span>}
         </span>
       </div>
       <div className="grid grid-cols-2 gap-3">
@@ -80,14 +80,14 @@ export function ProductBuy({ product: p, phone, whatsapp }: { product: Product; 
         {phone && <a className="btn-call" href={`tel:${phone.replace(/\s+/g, '')}`}><Phone className="h-4 w-4" />Call for Order</a>}
       </div>
       {err && <p className="text-sm text-red-600">{err}</p>}
-      <div className="rounded-xl border border-line bg-gray-50 p-4">
+      <div className="rounded-xl border border-line bg-cream p-4">
         <div className="mb-2 flex items-center gap-x-2 text-sm font-semibold text-ink"><Truck className="h-5 w-5 text-gray-500" />Delivery</div>
         <select className="input py-2" value={district} onChange={(e) => setDistrict(e.target.value)} aria-label="Your district"><option value="">Choose your district to see the delivery charge</option>{districts.map((d) => <option key={d}>{d}</option>)}</select>
         {fee && <div className="mt-3 flex flex-col gap-1 border-t border-line pt-2 text-sm">
           <div className="flex justify-between"><span className="text-gray-600">Delivery charge</span><span className="font-semibold">{fee.fee ? taka(fee.fee) : 'Free'}</span></div>
           {fee.eta && <div className="flex justify-between"><span className="text-gray-600">Arrives in</span><span className="font-medium">{fee.eta}</span></div>}
         </div>}
-        <p className="mt-3 text-xs font-medium leading-relaxed text-green-600">✓ Cash on delivery available · check the parcel before you pay</p>
+        <p className="mt-3 text-xs font-medium leading-relaxed text-brand-ink">✓ Cash on delivery available · check the parcel before you pay</p>
       </div>
     </div>
   );

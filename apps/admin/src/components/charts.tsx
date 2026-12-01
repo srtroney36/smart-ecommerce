@@ -3,7 +3,7 @@
 // A single series needs no legend: the card's title names it.
 import { useState } from 'react';
 
-export function BarSeries({ data, format, color = '#4f46e5', height = 180 }: {
+export function BarSeries({ data, format, color = '#6CC205', height = 180 }: {
   data: { label: string; value: number; sub?: string }[]; format: (n: number) => string; color?: string; height?: number;
 }) {
   const [hover, setHover] = useState<number | null>(null);
@@ -23,8 +23,8 @@ export function BarSeries({ data, format, color = '#4f46e5', height = 180 }: {
       <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label="Bar chart">
         {ticks.map((t) => (
           <g key={t}>
-            <line x1={pad.l} x2={W - pad.r} y1={y(t)} y2={y(t)} stroke="#e2e8f0" strokeWidth={1} />
-            <text x={pad.l - 6} y={y(t) + 3} textAnchor="end" fontSize={10} fill="#64748b">{short(t)}</text>
+            <line x1={pad.l} x2={W - pad.r} y1={y(t)} y2={y(t)} stroke="#E5E4DE" strokeWidth={1} />
+            <text x={pad.l - 6} y={y(t) + 3} textAnchor="end" fontSize={10} fill="#6B6E67">{short(t)}</text>
           </g>
         ))}
         {data.map((d, i) => {
@@ -36,7 +36,7 @@ export function BarSeries({ data, format, color = '#4f46e5', height = 180 }: {
               <rect x={pad.l + i * slot} y={pad.t} width={slot} height={plotH} fill="transparent" />
               {h > 0 && <path d={roundedTop(x, y(d.value), bw, h, r)} fill={color} opacity={hover === null || hover === i ? 1 : 0.45} />}
               {(i === 0 || i === data.length - 1 || i % Math.ceil(data.length / 6) === 0) && (
-                <text x={x + bw / 2} y={H - 6} textAnchor="middle" fontSize={10} fill="#64748b">{d.label}</text>
+                <text x={x + bw / 2} y={H - 6} textAnchor="middle" fontSize={10} fill="#6B6E67">{d.label}</text>
               )}
             </g>
           );

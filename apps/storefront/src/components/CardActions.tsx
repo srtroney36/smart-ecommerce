@@ -20,10 +20,10 @@ export function CardActions({ product, soldOut }: { product: Product; soldOut: b
   };
   return (
     <div className="mt-2 flex w-full flex-row gap-x-2">
-      <button onClick={() => go('add')} disabled={soldOut || !!busy} className={`${base} bg-gray-900 text-white hover:bg-gray-700`}>
+      <button onClick={() => go('add')} disabled={soldOut || !!busy} className={`${base} bg-secondary text-secondary-fg hover:opacity-90`}>
         {busy === 'add' ? <span className="animate-pulse">Adding…</span> : soldOut ? 'Out of stock' : single ? <><ShoppingCart className="h-3.5 w-3.5" />Add to Cart</> : 'Select Options'}
       </button>
-      {!soldOut && <button onClick={() => go('buy')} disabled={!!busy} className={`${base} bg-buy text-gray-900 hover:bg-buy-dark`}>{single ? 'Buy Now' : 'Buy Now →'}</button>}
+      {!soldOut && <button onClick={() => go('buy')} disabled={!!busy} className={`${base} bg-brand text-brand-fg hover:brightness-95`}>{single ? 'Buy Now' : 'Buy Now →'}</button>}
     </div>
   );
 }

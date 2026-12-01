@@ -55,7 +55,7 @@ function ModeCards({ value, options, onChange, disabled }: { value: string; opti
   return (
     <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
       {options.map((o) => (
-        <button key={o.v} disabled={disabled} onClick={() => onChange(o.v)} className={clsx('rounded-xl border-2 p-3 text-left transition', value === o.v ? 'border-brand bg-brand-soft' : 'border-line bg-white hover:border-slate-300')}>
+        <button key={o.v} disabled={disabled} onClick={() => onChange(o.v)} className={clsx('rounded-xl border-2 p-3 text-left transition', value === o.v ? 'border-brand-lime bg-brand-soft' : 'border-line bg-white hover:border-slate-300')}>
           <div className="font-medium">{o.t}</div><div className="mt-0.5 text-xs text-ink-mute">{o.d}</div>
         </button>
       ))}
@@ -202,7 +202,7 @@ function Simulator() {
         <div className="mb-3 min-h-[320px] space-y-2 rounded-lg bg-slate-50 p-3">
           {!chat.length && <p className="py-16 text-center text-sm text-ink-mute">Write the way your customers do ("dam koto?", a product name, "order korte chai"). Nothing is sent to anyone.</p>}
           {chat.map((m, i) => <div key={i} className={clsx('flex', m.role === 'shop' ? 'justify-start' : 'justify-end')}>
-            <div className={clsx('max-w-[80%] whitespace-pre-wrap rounded-2xl px-3 py-2 text-sm', m.role === 'shop' ? 'bg-white shadow-sm' : 'bg-brand text-white')}>{m.text}</div></div>)}
+            <div className={clsx('max-w-[80%] whitespace-pre-wrap rounded-2xl px-3 py-2 text-sm', m.role === 'shop' ? 'border border-line/70 bg-white shadow-sm' : 'bg-obsidian text-white')}>{m.text}</div></div>)}
           {last && !!last.reply.cards.length && <div className="flex gap-2 overflow-x-auto">{last.reply.cards.map((c, i) => (
             <div key={i} className="w-32 shrink-0 overflow-hidden rounded-lg border border-line bg-white text-xs">{c.image_url && <img src={c.image_url} alt="" className="h-20 w-full object-cover" />}<div className="p-1.5"><div className="truncate font-medium">{c.title}</div>{c.price !== null && taka(c.price)}</div></div>))}</div>}
           {last && !!last.reply.chips.length && <div className="flex flex-wrap gap-1">{last.reply.chips.map((c) => <button key={c} onClick={() => setText(c)} className="rounded-full border border-brand/40 bg-white px-2 py-0.5 text-xs text-brand">{c}</button>)}</div>}

@@ -11,7 +11,7 @@ export const StoreSettings = z.object({
   tagline: text(200).default(''),
   logo_url: url.default(''),
   favicon_url: url.default(''),
-  primary_color: text(20).default('#111827'),
+  primary_color: text(20).default('#79d601'),
   currency: z.literal('BDT').default('BDT'),
   // The "Call to order" button, the hotline and WhatsApp shown on the storefront.
   order_phone: text(40).default(''),
@@ -171,8 +171,26 @@ export const ChannelSettings = z.object({
   }).default({}),
 });
 
+export const ThemeSettings = z.object({
+  primary_color: text(20).default('#79d601'),
+  primary_text_color: text(20).default('#14190b'),
+  secondary_color: text(20).default('#18181a'),
+  secondary_text_color: text(20).default('#ffffff'),
+  header_custom: z.boolean().default(true),
+  header_bg_color: text(20).default('#18181a'),
+  header_text_color: text(20).default('#ffffff'),
+  show_category_bar: z.boolean().default(true),
+  category_bar_custom: z.boolean().default(true),
+  category_bar_bg_color: text(20).default('#232326'),
+  category_bar_text_color: text(20).default('#e4e4e7'),
+  footer_custom: z.boolean().default(true),
+  footer_bg_color: text(20).default('#f2f1ec'),
+  footer_text_color: text(20).default('#141513'),
+});
+
 export const SECTIONS = {
   store: StoreSettings,
+  theme: ThemeSettings,
   checkout: CheckoutSettings,
   orders: OrderSettings,
   couriers: CourierSettings,
@@ -189,4 +207,4 @@ export const SECTION_KEYS = Object.keys(SECTIONS) as SectionKey[];
 export const isSection = (k: string): k is SectionKey => k in SECTIONS;
 
 // What the storefront may read without signing in (no internal choices such as AI rules or courier rates).
-export const PUBLIC_SECTIONS: SectionKey[] = ['store', 'checkout', 'tracking', 'auth', 'storefront'];
+export const PUBLIC_SECTIONS: SectionKey[] = ['store', 'theme', 'checkout', 'tracking', 'auth', 'storefront'];

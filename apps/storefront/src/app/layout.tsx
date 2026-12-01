@@ -6,7 +6,7 @@ import { CartDrawer } from '@/components/CartDrawer';
 import { ChatWidget } from '@/components/ChatWidget';
 import { Footer } from '@/components/Footer';
 import { Header, type NavCategory } from '@/components/Header';
-import { getSettings, store } from '@/lib/api';
+import { getSettings, store, type Settings } from '@/lib/api';
 import { CartProvider } from '@/lib/cart';
 import './globals.css';
 
@@ -23,13 +23,31 @@ export async function generateMetadata(): Promise<Metadata> {
   };
 }
 
-// "#4f46e5" → "79 70 229" for rgb(var(--brand) / alpha) in Tailwind. Black, as Buno, when unset.
-const rgb = (hex: string) => {
-  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
-  if (!m) return '0 0 0';
-  const n = parseInt(m[1], 16);
-  return `${(n >> 16) & 255} ${(n >> 8) & 255} ${n & 255}`;
-};
+function parseRgb(hex: string | undefined, fallback: [number, number, number]): [number, number, number] {
+  const s = (hex ?? '').trim().replace(/^#/, '');
+  const full = s.length === 3 ? s.split('').map((c) => c + c).join('') : s;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) return fallback;
+  const n = parseInt(full, 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+// Convert Settings → Theme & colours into CSS RGB variables for buttons, badges, and readable inline links.
+function themeVars(settings: Settings | null) {
+  const t = settings?.theme;
+  const [pr, pg, pb] = parseRgb(t?.primary_color || settings?.store.primary_color, [121, 214, 1]);
+  const [pfr, pfg, pfb] = parseRgb(t?.primary_text_color, [20, 25, 11]);
+  const [sr, sg, sb] = parseRgb(t?.secondary_color, [24, 24, 26]);
+  const [sfr, sfg, sfb] = parseRgb(t?.secondary_text_color, [255, 255, 255]);
+  const light = (0.299 * pr + 0.587 * pg + 0.114 * pb) / 255 > 0.52;
+  const ink = light ? `${Math.round(pr * 0.54)} ${Math.round(pg * 0.57)} ${Math.round(pb * 0.1)}` : `${pr} ${pg} ${pb}`;
+  return {
+    '--brand': `${pr} ${pg} ${pb}`,
+    '--brand-fg': `${pfr} ${pfg} ${pfb}`,
+    '--brand-ink': ink,
+    '--secondary': `${sr} ${sg} ${sb}`,
+    '--secondary-fg': `${sfr} ${sfg} ${sfb}`,
+  } as Record<string, string>;
+}
 
 type Cat = { id: string; name: string; handle: string; parent_id: string | null };
 
@@ -37,15 +55,15 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   const [settings, cats, pages] = await Promise.all([
     getSettings().catch(() => null),
     store<{ categories: Cat[] }>('/store/categories', { revalidate: 120 }).catch(() => ({ categories: [] as Cat[] })),
-    store<{ pages: { slug: string; title: string; show_in_footer: boolean }[] }>('/store/pages', { revalidate: 300 }).catch(() => ({ pages: [] })),
+    store<{ pages: { slug: string; title: string; show_in_footer: boolean; footer_group?: string; position?: number }[] }>('/store/pages', { revalidate: 0 }).catch(() => ({ pages: [] })),
   ]);
   const top = cats.categories.filter((c) => !c.parent_id);
   const tree: NavCategory[] = top.map((c) => ({ ...c, children: cats.categories.filter((x) => x.parent_id === c.id) }));
   return (
-    <html lang="en" className={`${sans.variable} ${bangla.variable}`} style={{ ['--brand' as string]: rgb(settings?.store.primary_color ?? '') }}>
+    <html lang="en" className={`${sans.variable} ${bangla.variable}`} style={themeVars(settings)}>
       <body>
         <CartProvider>
-          {settings?.store.announcement && <div className="bg-gray-900 px-4 py-2 text-center text-xs font-medium text-white">{settings.store.announcement}</div>}
+          {settings?.store.announcement && <div className="bg-brand px-4 py-2 text-center text-xs font-semibold text-brand-fg">{settings.store.announcement}</div>}
           <Header settings={settings} categories={tree} />
           <main className="min-h-[60vh]">{children}</main>
           <Footer settings={settings} pages={pages.pages.filter((p) => p.show_in_footer)} categories={top} />

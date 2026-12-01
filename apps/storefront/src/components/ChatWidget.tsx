@@ -54,45 +54,48 @@ export function ChatWidget({ greeting, storeName }: { greeting: string; storeNam
   const lastIsShop = msgs.length > 0 && msgs[msgs.length - 1].direction === 'out';
 
   return (
-    <div className="fixed bottom-4 right-4 z-40">
+    <div className="fixed bottom-4 right-4 z-40 max-md:bottom-16">
       {open && (
         <div className="mb-3 flex h-[min(560px,75vh)] w-[min(380px,calc(100vw-2rem))] flex-col overflow-hidden rounded-2xl border border-line bg-white shadow-2xl">
-          <header className="flex items-center justify-between bg-brand px-4 py-3 text-white">
-            <div><div className="font-medium">{storeName}</div><div className="text-xs opacity-80">We usually reply in a few minutes</div></div>
-            <button onClick={() => setOpen(false)} aria-label="Close chat">✕</button>
+          <header className="flex items-center justify-between bg-secondary px-4 py-3 text-secondary-fg">
+            <div className="flex items-center gap-2.5">
+              <span className="h-2.5 w-2.5 rounded-full bg-brand shadow-[0_0_8px_rgb(var(--brand))]" />
+              <div><div className="font-medium">{storeName}</div><div className="text-xs opacity-75">We usually reply in a few minutes</div></div>
+            </div>
+            <button onClick={() => setOpen(false)} className="opacity-75 hover:opacity-100" aria-label="Close chat">✕</button>
           </header>
-          <div className="flex-1 space-y-2 overflow-y-auto bg-cream p-3">
-            <div className="max-w-[85%] rounded-2xl rounded-tl-sm bg-white px-3 py-2 text-sm shadow-sm">{greeting}</div>
+          <div className="flex-1 space-y-2 overflow-y-auto bg-canvas p-3">
+            <div className="max-w-[85%] rounded-2xl rounded-tl-sm border border-line/70 bg-white px-3 py-2 text-sm shadow-sm">{greeting}</div>
             {msgs.map((m) => (
               <div key={m.id} className={m.direction === 'in' ? 'flex justify-end' : ''}>
                 <div className="max-w-[85%] space-y-1.5">
-                  {m.text && <div className={`whitespace-pre-wrap rounded-2xl px-3 py-2 text-sm ${m.direction === 'in' ? 'rounded-tr-sm bg-brand text-white' : 'rounded-tl-sm bg-white shadow-sm'}`}>{m.text}</div>}
+                  {m.text && <div className={`whitespace-pre-wrap rounded-2xl px-3 py-2 text-sm ${m.direction === 'in' ? 'rounded-tr-sm bg-secondary text-secondary-fg' : 'rounded-tl-sm border border-line/70 bg-white shadow-sm'}`}>{m.text}</div>}
                   {m.attachments?.map((a, i) => a.type === 'image' && <img key={i} src={a.url} alt="" className="max-h-40 rounded-xl" />)}
                   {m.payload?.images?.map((u) => <img key={u} src={u} alt="" className="max-h-48 rounded-xl" />)}
                   {!!m.payload?.cards?.length && <div className="flex gap-2 overflow-x-auto pb-1">{m.payload.cards.map((c) => (
                     <div key={c.handle} className="w-36 shrink-0 overflow-hidden rounded-xl border border-line bg-white text-xs">
                       {c.image_url && <img src={c.image_url} alt="" className="h-24 w-full object-cover" />}
                       <div className="space-y-1 p-2"><div className="line-clamp-2 font-medium">{c.title}</div>{c.price !== null && <div>{taka(c.price)}</div>}
-                        <button className="w-full rounded-full bg-brand py-1 text-white" onClick={() => send(`I want to order this [tap: order ${c.handle}]`)}>Order this</button>
-                        <Link href={`/products/${c.handle}`} className="block text-center underline">View</Link></div>
+                        <button className="w-full rounded-full bg-brand py-1 font-semibold text-brand-fg" onClick={() => send(`I want to order this [tap: order ${c.handle}]`)}>Order this</button>
+                        <Link href={`/products/${c.handle}`} className="block text-center text-brand-ink underline">View</Link></div>
                     </div>
                   ))}</div>}
                 </div>
               </div>
             ))}
             {lastIsShop && lastChips.length > 0 && <div className="flex flex-wrap gap-1.5">{lastChips.map((c) => (
-              <button key={c} onClick={() => send(c)} className="rounded-full border border-brand bg-white px-3 py-1 text-xs text-brand">{c}</button>))}</div>}
+              <button key={c} onClick={() => send(c)} className="rounded-full border border-brand-ink/35 bg-white px-3 py-1 text-xs font-medium text-brand-ink hover:bg-cream">{c}</button>))}</div>}
             <div ref={bottom} />
           </div>
-          <form className="flex gap-2 border-t border-line p-2" onSubmit={(e) => { e.preventDefault(); send(text); }}>
+          <form className="flex gap-2 border-t border-line bg-white p-2" onSubmit={(e) => { e.preventDefault(); send(text); }}>
             <input className="input rounded-full" placeholder="Write a message…" value={text} onChange={(e) => setText(e.target.value)} aria-label="Message" />
-            <button className="btn-primary px-4" disabled={sending || !text.trim()}>Send</button>
+            <button className="btn-primary rounded-full px-4" disabled={sending || !text.trim()}>Send</button>
           </form>
         </div>
       )}
-      <button onClick={() => setOpen(!open)} className="relative ml-auto flex h-14 w-14 items-center justify-center rounded-full bg-brand text-2xl text-white shadow-lg" aria-label="Chat with us">
+      <button onClick={() => setOpen(!open)} className="relative ml-auto flex h-14 w-14 items-center justify-center rounded-full bg-secondary text-xl text-secondary-fg ring-2 ring-brand/70 shadow-xl transition hover:scale-105" aria-label="Chat with us">
         {open ? '✕' : '💬'}
-        {unread > 0 && <span className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-red-600 px-1 text-xs">{unread}</span>}
+        {unread > 0 && <span className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-brand px-1 text-xs font-bold text-brand-fg">{unread}</span>}
       </button>
     </div>
   );

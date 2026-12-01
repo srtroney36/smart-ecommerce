@@ -36,9 +36,26 @@ export type Product = {
   variants: Variant[]; brand: { name: string; handle: string; logo_url: string | null } | null; categories: { name: string; handle: string }[];
   collection: { title: string; handle: string } | null; rating: { average: number | null; count: number } | null; created_at: string;
 };
+export type ThemeSettings = {
+  primary_color: string;
+  primary_text_color: string;
+  secondary_color: string;
+  secondary_text_color: string;
+  header_custom: boolean;
+  header_bg_color: string;
+  header_text_color: string;
+  show_category_bar: boolean;
+  category_bar_custom: boolean;
+  category_bar_bg_color: string;
+  category_bar_text_color: string;
+  footer_custom: boolean;
+  footer_bg_color: string;
+  footer_text_color: string;
+};
 export type Settings = {
   store: { name: string; tagline: string; logo_url: string; favicon_url: string; primary_color: string; order_phone: string; hotline: string; whatsapp: string; email: string; address: string;
     social: Record<string, string>; announcement: string };
+  theme?: ThemeSettings;
   checkout: { methods: { cod: boolean; sslcommerz: boolean; bkash: boolean }; ask_email: boolean; note: string };
   tracking: { meta_pixel_id: string; ga4_id: string; gtm_id: string; tiktok_pixel_id: string };
   auth: { password: boolean; phone_otp: boolean; google: boolean };
@@ -46,7 +63,7 @@ export type Settings = {
   chat: { enabled: boolean; greeting: string; color: string };
 };
 
-export const getSettings = () => store<Settings>('/store/settings', { revalidate: 60 });
+export const getSettings = () => store<Settings>('/store/settings', { revalidate: 0 });
 
 export const taka = (n: number | null | undefined) => (n === null || n === undefined ? '' : `৳${Number(n).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`);
 export const priceRange = (p: Product) => {

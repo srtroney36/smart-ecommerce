@@ -28,7 +28,7 @@ export async function Listing({ title, intro, filter, params, base }: {
       <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-b border-line pb-4 text-sm">
         <span className="text-mute">{r.count} product{r.count === 1 ? '' : 's'}</span>
         <div className="flex flex-wrap items-center gap-2">
-          <Link href={link({ in_stock: inStock ? '' : 'true', page: '' })} className={`rounded-lg border px-3 py-1.5 ${inStock ? 'border-ink bg-ink text-white' : 'border-line'}`}>In stock only</Link>
+          <Link href={link({ in_stock: inStock ? '' : 'true', page: '' })} className={`rounded-lg border px-3 py-1.5 ${inStock ? 'border-secondary bg-secondary text-secondary-fg' : 'border-line'}`}>In stock only</Link>
           {SORTS.map(([k, l]) => <Link key={k} href={link({ sort: k, page: '' })} className={`rounded-lg px-3 py-1.5 ${sort === k ? 'bg-cream font-medium' : 'text-mute hover:text-ink'}`}>{l}</Link>)}
         </div>
       </div>
@@ -39,7 +39,7 @@ export async function Listing({ title, intro, filter, params, base }: {
         </div>
       )}
       {pages > 1 && <nav className="mt-12 flex justify-center gap-2 text-sm">
-        {Array.from({ length: pages }, (_, k) => k + 1).map((n) => <Link key={n} href={link({ page: String(n) })} className={`flex h-9 w-9 items-center justify-center rounded-lg ${n === page ? 'bg-ink text-white' : 'border border-line'}`}>{n}</Link>)}
+        {Array.from({ length: pages }, (_, k) => k + 1).map((n) => <Link key={n} href={link({ page: String(n) })} className={`flex h-9 w-9 items-center justify-center rounded-lg ${n === page ? 'bg-secondary text-secondary-fg' : 'border border-line'}`}>{n}</Link>)}
       </nav>}
     </div>
   );

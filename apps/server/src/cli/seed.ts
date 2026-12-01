@@ -3,6 +3,7 @@
 import { ensureSystemRoles } from '../auth/staff.ts';
 import { newId } from '../lib/ids.ts';
 import { createProduct } from '../modules/catalog/service.ts';
+import { ensureDefaultPages } from '../modules/content/default-pages.ts';
 import { openDb } from './db.ts';
 
 const { db } = await openDb();
@@ -54,15 +55,7 @@ await db.tx(async (tx) => {
     [newId('slide'), hero, 'https://picsum.photos/seed/hero/1600/700']);
   await tx.query(`INSERT INTO home_sections (id, title, type, layout, position, settings) VALUES ($1, 'Shop by category', 'featured_categories', 'grid', 1, '{}')`, [newId('section')]);
   await tx.query(`INSERT INTO home_sections (id, title, type, layout, position, settings) VALUES ($1, 'Featured', 'product_showcase', 'grid_4', 2, '{"source":"featured","limit":8,"heading":"Featured"}')`, [newId('section')]);
-  for (const [i, [slug, title, content]] of [
-    ['about-us', 'About us', 'We are a small studio making home decor by hand.'],
-    ['shipping', 'Shipping', 'Inside Dhaka 1-2 days, outside Dhaka 2-4 days. Cash on delivery everywhere.'],
-    ['returns', 'Returns & exchanges', 'Received something damaged or wrong? Message us within 3 days with a photo and we will sort it out.'],
-    ['privacy', 'Privacy policy', 'We use your details only to deliver your order.'],
-    ['terms', 'Terms', 'Prices are in BDT and include VAT.'],
-  ].entries()) {
-    await tx.query('INSERT INTO pages (id, slug, title, content, position) VALUES ($1, $2, $3, $4, $5)', [newId('page'), slug, title, content, i]);
-  }
+  await ensureDefaultPages(tx);
   await tx.query(`INSERT INTO promotions (id, code, kind, value, min_subtotal) VALUES ($1, 'WELCOME10', 'percent', 10, 1000)`, [newId('promotion')]);
   await tx.query(`INSERT INTO settings (key, value) VALUES ('store', $1) ON CONFLICT (key) DO NOTHING`,
     [JSON.stringify({ name: 'Mati Home', tagline: 'Handmade home decor', order_phone: '01700000000', hotline: '01700000000' })]);

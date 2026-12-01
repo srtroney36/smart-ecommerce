@@ -1,4 +1,5 @@
-// Buno's footer: a brand column (logo, blurb, contact, round social icons) and four link columns.
+// Storefront footer: Brand column + Information, Shop By, Support, and Consumer Policy columns.
+// Links come from Admin → Website → Pages (grouped by footer_group & position), Blog, and active categories.
 import { Mail, MapPin, Phone } from 'lucide-react';
 import Link from 'next/link';
 import type { ReactNode } from 'react';
@@ -11,51 +12,86 @@ const YouTube = ({ className }: { className?: string }) => <svg className={class
 const SOCIAL: Record<string, { label: string; Icon: (p: { className?: string }) => ReactNode }> = {
   facebook: { label: 'Facebook', Icon: Facebook }, instagram: { label: 'Instagram', Icon: Instagram }, tiktok: { label: 'TikTok', Icon: TikTok }, youtube: { label: 'YouTube', Icon: YouTube },
 };
-// Pages about returns, refunds, delivery and the like go under "Policies"; the rest under "Information".
-const POLICY = /return|refund|exchange|cancel|privacy|terms|shipping|delivery|payment|pre-?order|policy/;
+
+type FooterPage = { slug: string; title: string; footer_group?: string; position?: number };
 
 function Column({ title, links }: { title: string; links: { label: string; href: string }[] }) {
   if (!links.length) return null;
   return (
     <nav aria-label={title}>
-      <h3 className="mb-4 text-sm font-semibold uppercase tracking-wide text-ink">{title}</h3>
-      <ul className="flex flex-col gap-2.5">{links.map((l) => <li key={l.href}><Link href={l.href} className="text-sm text-mute transition-colors hover:text-brand">{l.label}</Link></li>)}</ul>
+      <h3 className="mb-4 text-xs font-bold uppercase tracking-wider text-current">{title}</h3>
+      <ul className="flex flex-col gap-2.5">{links.map((l) => <li key={`${l.href}-${l.label}`}><Link href={l.href} className="text-sm text-current opacity-75 transition-opacity hover:opacity-100">{l.label}</Link></li>)}</ul>
     </nav>
   );
 }
 
-export function Footer({ settings, pages, categories }: { settings: Settings | null; pages: { slug: string; title: string }[]; categories: { id: string; name: string; handle: string }[] }) {
+const hrefOf = (slug: string) => (slug === 'order-tracking' ? '/order-tracking' : `/pages/${slug}`);
+
+export function Footer({ settings, pages, categories }: { settings: Settings | null; pages: FooterPage[]; categories: { id: string; name: string; handle: string }[] }) {
   const s = settings?.store;
+  const t = settings?.theme;
   const social = Object.entries(s?.social ?? {}).filter(([k, v]) => v && SOCIAL[k]);
   const phone = s?.order_phone || s?.hotline;
+  const footerBg = t?.footer_custom === false ? '#f2f1ec' : (t?.footer_bg_color || '#f2f1ec');
+  const footerFg = t?.footer_custom === false ? '#141513' : (t?.footer_text_color || '#141513');
+  const hairline = 'color-mix(in srgb, currentColor 14%, transparent)';
+
+  const byPos = (a: { position?: number }, b: { position?: number }) => (a.position ?? 0) - (b.position ?? 0);
+  const infoLinks = [
+    ...pages.filter((p) => (p.footer_group ?? 'information') === 'information').map((p) => ({ label: p.title, href: hrefOf(p.slug), position: p.position ?? 0 })),
+    { label: 'Blog', href: '/blog', position: 35 },
+  ].sort(byPos);
+  const supportLinks = pages
+    .filter((p) => p.footer_group === 'support')
+    .sort(byPos)
+    .map((p) => ({ label: p.title, href: hrefOf(p.slug) }));
+  const policyLinks = pages
+    .filter((p) => p.footer_group === 'consumer_policy')
+    .sort(byPos)
+    .map((p) => ({ label: p.title, href: hrefOf(p.slug) }));
+  const shopByLinks = categories.slice(0, 8).map((c) => ({ label: c.name, href: `/categories/${c.handle}` }));
+
   return (
-    <footer className="mt-16 w-full border-t border-line bg-gray-50" aria-label="Site footer">
+    <footer className="mt-16 w-full border-t" style={{ backgroundColor: footerBg, color: footerFg, borderColor: hairline }} aria-label="Site footer">
       <div className="content-container py-16">
         <div className="grid grid-cols-1 gap-12 lg:grid-cols-[300px_1fr] lg:gap-16">
-          <div className="flex flex-col gap-6">
-            <Link href="/" className="self-start">{s?.logo_url ? <img src={s.logo_url} alt={s.name} className="h-12 w-auto" /> : <span className="text-xl font-semibold uppercase tracking-wide">{s?.name}</span>}</Link>
-            {s?.tagline && <p className="max-w-xs text-sm leading-relaxed text-mute">{s.tagline}</p>}
-            <address className="flex flex-col gap-3 text-sm not-italic text-mute">
-              {s?.address && <div className="flex items-start gap-2.5"><MapPin className="mt-0.5 h-4 w-4 shrink-0 text-gray-400" /><span className="whitespace-pre-line">{s.address}</span></div>}
-              {phone && <a href={`tel:${phone}`} className="flex items-center gap-2.5 transition-colors hover:text-brand"><Phone className="h-4 w-4 shrink-0 text-gray-400" />{phone}</a>}
-              {s?.hotline && s.hotline !== phone && <div className="flex items-center gap-2.5"><Phone className="h-4 w-4 shrink-0 text-gray-400" /><span><span className="text-gray-400">Hotline: </span>{s.hotline}</span></div>}
-              {s?.email && <a href={`mailto:${s.email}`} className="flex items-center gap-2.5 transition-colors hover:text-brand"><Mail className="h-4 w-4 shrink-0 text-gray-400" />{s.email}</a>}
+          <div className="flex flex-col gap-5">
+            <Link href="/" className="self-start">
+              {s?.logo_url ? <img src={s.logo_url} alt={s.name} className="h-12 w-auto" /> : (
+                <span className="inline-flex items-center gap-2.5">
+                  <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-brand text-xs font-extrabold text-brand-fg">{(s?.name ?? 'S').slice(0, 1).toUpperCase()}</span>
+                  <span className="text-xl font-semibold tracking-tight text-current">{s?.name}</span>
+                </span>
+              )}
+            </Link>
+            {s?.tagline && <p className="max-w-xs text-sm leading-relaxed opacity-75">{s.tagline}</p>}
+            <address className="flex flex-col gap-2.5 text-sm not-italic opacity-80">
+              {s?.address && <div className="flex items-start gap-2.5"><MapPin className="mt-0.5 h-4 w-4 shrink-0 opacity-65" /><span className="whitespace-pre-line">{s.address}</span></div>}
+              {phone && <a href={`tel:${phone}`} className="flex items-center gap-2.5 transition-opacity hover:opacity-100"><Phone className="h-4 w-4 shrink-0 opacity-65" />{phone}</a>}
+              {s?.hotline && s.hotline !== phone && <div className="flex items-center gap-2.5"><Phone className="h-4 w-4 shrink-0 opacity-65" /><span><span className="opacity-65">Hotline: </span>{s.hotline}</span></div>}
+              {s?.email && <a href={`mailto:${s.email}`} className="flex items-center gap-2.5 transition-opacity hover:opacity-100"><Mail className="h-4 w-4 shrink-0 opacity-65" />{s.email}</a>}
             </address>
-            {social.length > 0 && <div className="flex gap-3" aria-label="Social media links">{social.map(([k, v]) => {
+            {social.length > 0 && <div className="flex gap-3 pt-1" aria-label="Social media links">{social.map(([k, v]) => {
               const { label, Icon } = SOCIAL[k];
               return <a key={k} href={v} target="_blank" rel="noopener noreferrer" aria-label={`Follow us on ${label}`}
-                className="flex h-9 w-9 items-center justify-center rounded-full border border-line text-mute transition-colors hover:border-transparent hover:bg-brand hover:text-white"><Icon className="h-4 w-4" /></a>;
+                style={{ borderColor: 'color-mix(in srgb, currentColor 22%, transparent)' }}
+                className="flex h-9 w-9 items-center justify-center rounded-full border text-current opacity-80 transition-all hover:border-transparent hover:bg-brand hover:text-brand-fg hover:opacity-100"><Icon className="h-4 w-4" /></a>;
             })}</div>}
           </div>
           <div className="grid grid-cols-2 gap-8 md:grid-cols-4">
-            <Column title="Information" links={[...pages.filter((p) => !POLICY.test(p.slug)).map((p) => ({ label: p.title, href: `/pages/${p.slug}` })), { label: 'Blog', href: '/blog' }]} />
-            <Column title="Support" links={[{ label: 'Order Tracking', href: '/order-tracking' }, { label: 'My Account', href: '/account' }, { label: 'Cart', href: '/checkout' }]} />
-            <Column title="Policies" links={pages.filter((p) => POLICY.test(p.slug)).map((p) => ({ label: p.title, href: `/pages/${p.slug}` }))} />
-            <Column title="Categories" links={categories.slice(0, 8).map((c) => ({ label: c.name, href: `/categories/${c.handle}` }))} />
+            <Column title="Information" links={infoLinks} />
+            <Column title="Shop By" links={shopByLinks} />
+            <Column title="Support" links={supportLinks.length ? supportLinks : [{ label: 'Order Tracking', href: '/order-tracking' }]} />
+            <Column title="Consumer Policy" links={policyLinks} />
           </div>
         </div>
       </div>
-      <div className="border-t border-line py-5 text-center text-xs text-mute">© {new Date().getFullYear()} {s?.name}. All rights reserved.</div>
+      <div className="border-t py-5 text-xs opacity-70" style={{ borderColor: hairline }}>
+        <div className="content-container flex flex-col items-center justify-between gap-2 sm:flex-row">
+          <span>© {new Date().getFullYear()} {s?.name}. All rights reserved.</span>
+          {s?.tagline && <span>{s.tagline}</span>}
+        </div>
+      </div>
     </footer>
   );
 }

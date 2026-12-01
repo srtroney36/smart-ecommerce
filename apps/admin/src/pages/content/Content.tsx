@@ -1,15 +1,23 @@
 // The website's content: homepage sections, pages (about, policies), the blog, and reviews waiting for approval.
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
-import { Badge, Button, Card, Empty, ErrorNote, Field, Input, Modal, PageHeader, Select, Spinner, Table, Tabs, Td, Textarea, Toggle } from '../../components/ui.tsx';
+import { useSearchParams } from 'react-router-dom';
+import { Badge, Button, Card, clsx, Empty, ErrorNote, Field, Input, Modal, PageHeader, Select, Spinner, Table, Tabs, Td, Textarea, Toggle, type Tone } from '../../components/ui.tsx';
 import { api, del, post, upload } from '../../lib/api.ts';
 import { day, label } from '../../lib/format.ts';
 
+const STOREFRONT_URL = (import.meta.env.VITE_STOREFRONT_URL ?? 'http://localhost:8001').replace(/\/$/, '');
+
+type TabKey = 'home' | 'pages' | 'blog' | 'reviews';
+
 export function Content() {
-  const [tab, setTab] = useState<'home' | 'pages' | 'blog' | 'reviews'>('home');
+  const [params, setParams] = useSearchParams();
+  const raw = params.get('tab');
+  const tab: TabKey = raw === 'pages' || raw === 'blog' || raw === 'reviews' ? raw : 'home';
+  const setTab = (next: TabKey) => setParams(next === 'home' ? {} : { tab: next });
   return (
     <>
-      <PageHeader title="Website" subtitle="What customers see on your storefront." />
+      <PageHeader title="Website" subtitle="What customers see on your storefront: homepage, footer pages, blog, and reviews." />
       <Tabs value={tab} onChange={setTab} tabs={[{ value: 'home', label: 'Homepage' }, { value: 'pages', label: 'Pages' }, { value: 'blog', label: 'Blog' }, { value: 'reviews', label: 'Reviews' }]} />
       <div className="mt-4">{tab === 'home' ? <Homepage /> : tab === 'pages' ? <Pages /> : tab === 'blog' ? <Blog /> : <Reviews />}</div>
     </>
@@ -123,22 +131,176 @@ function SectionForm({ s, set }: { s: Section; set: (s: Section) => void }) {
   );
 }
 
+type FooterGroup = 'information' | 'support' | 'consumer_policy';
+type PageRow = {
+  id?: string;
+  slug: string;
+  title: string;
+  content: string;
+  is_published: boolean;
+  show_in_footer: boolean;
+  footer_group: FooterGroup;
+  position: number;
+  seo_description: string | null;
+};
+
+const GROUP_META: Record<FooterGroup, { label: string; tone: Tone }> = {
+  information: { label: 'Information', tone: 'blue' },
+  support: { label: 'Support', tone: 'brand' },
+  consumer_policy: { label: 'Consumer Policy', tone: 'orange' },
+};
+
+const toSlug = (s: string) => s.toLowerCase().trim().replace(/&/g, 'and').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+
 function Pages() {
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ['pages'], queryFn: () => api<{ pages: { id: string; slug: string; title: string; content: string; is_published: boolean; show_in_footer: boolean; position: number; seo_description: string | null }[] }>('/admin/pages') });
-  const [edit, setEdit] = useState<any>(null);
-  const save = useMutation({ mutationFn: (p: any) => post(p.id ? `/admin/pages/${p.id}` : '/admin/pages', p), onSuccess: () => { setEdit(null); qc.invalidateQueries({ queryKey: ['pages'] }); } });
+  const q = useQuery({ queryKey: ['pages'], queryFn: () => api<{ pages: (PageRow & { id: string })[] }>('/admin/pages') });
+  const [group, setGroup] = useState<'all' | FooterGroup | 'hidden'>('all');
+  const [search, setSearch] = useState('');
+  const [edit, setEdit] = useState<PageRow | null>(null);
+  const [slugTouched, setSlugTouched] = useState(false);
+
+  const refresh = () => qc.invalidateQueries({ queryKey: ['pages'] });
+  const save = useMutation({
+    mutationFn: (p: PageRow) => post(p.id ? `/admin/pages/${p.id}` : '/admin/pages', { ...p, position: Number(p.position) || 0 }),
+    onSuccess: () => { setEdit(null); refresh(); },
+  });
+  const remove = useMutation({ mutationFn: (id: string) => del(`/admin/pages/${id}`), onSuccess: refresh });
+  const seedDefaults = useMutation({ mutationFn: () => post('/admin/pages/seed-defaults'), onSuccess: refresh });
+
+  const all = q.data?.pages ?? [];
+  const filtered = all.filter((p) => {
+    const matchGroup = group === 'all' ? true : group === 'hidden' ? (!p.show_in_footer || !p.is_published) : (p.show_in_footer && p.footer_group === group);
+    const matchSearch = !search.trim() || p.title.toLowerCase().includes(search.toLowerCase()) || p.slug.toLowerCase().includes(search.toLowerCase());
+    return matchGroup && matchSearch;
+  });
+
+  const openNew = () => {
+    setSlugTouched(false);
+    const fg: FooterGroup = group === 'information' || group === 'support' || group === 'consumer_policy' ? group : 'information';
+    setEdit({ slug: '', title: '', content: '', is_published: true, show_in_footer: true, footer_group: fg, position: 70, seo_description: '' });
+  };
+  const openEdit = (p: PageRow) => {
+    setSlugTouched(true);
+    setEdit({ ...p, footer_group: p.footer_group ?? 'information', seo_description: p.seo_description ?? '' });
+  };
+  const appendMd = (snippet: string) => edit && setEdit({ ...edit, content: `${edit.content}${edit.content.endsWith('\n') || !edit.content ? '' : '\n\n'}${snippet}` });
+
   return (
-    <Card title="Pages" padded={false} actions={<Button size="sm" variant="primary" onClick={() => setEdit({ slug: '', title: '', content: '', is_published: true, show_in_footer: true, position: 0 })}>+ Page</Button>}>
-      <Table head={['Title', 'URL', 'Footer', '']}>{q.data?.pages.map((p) => (
-        <tr key={p.id}><Td>{p.title} {!p.is_published && <Badge>hidden</Badge>}</Td><Td className="text-ink-mute">/pages/{p.slug}</Td><Td>{p.show_in_footer ? 'yes' : ''}</Td><Td className="text-right"><Button size="sm" variant="ghost" onClick={() => setEdit(p)}>Edit</Button></Td></tr>))}</Table>
-      <Modal open={!!edit} onClose={() => setEdit(null)} wide title="Page" footer={<Button variant="primary" loading={save.isPending} onClick={() => save.mutate(edit)}>Save</Button>}>
-        {edit && <div className="space-y-3">
-          <div className="grid gap-3 sm:grid-cols-2"><Field label="Title"><Input value={edit.title} onChange={(e) => setEdit({ ...edit, title: e.target.value })} /></Field>
-            <Field label="URL" hint="lowercase-with-dashes"><Input value={edit.slug} onChange={(e) => setEdit({ ...edit, slug: e.target.value })} /></Field></div>
-          <Field label="Content (Markdown)"><Textarea rows={14} value={edit.content} onChange={(e) => setEdit({ ...edit, content: e.target.value })} /></Field>
-          <div className="flex gap-6"><Toggle checked={edit.is_published} onChange={(v) => setEdit({ ...edit, is_published: v })} label="Published" /><Toggle checked={edit.show_in_footer} onChange={(v) => setEdit({ ...edit, show_in_footer: v })} label="In the footer" /></div>
-          <ErrorNote error={save.error} /></div>}
+    <Card
+      title="Storefront & footer pages"
+      padded={false}
+      actions={
+        <>
+          <Button size="sm" loading={seedDefaults.isPending} onClick={() => seedDefaults.mutate()}>Restore missing defaults</Button>
+          <Button size="sm" variant="primary" onClick={openNew}>+ New page</Button>
+        </>
+      }
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
+        <div className="flex flex-wrap gap-1.5">
+          {([
+            ['all', 'All', all.length],
+            ['information', 'Information', all.filter((p) => p.show_in_footer && p.footer_group === 'information').length],
+            ['support', 'Support', all.filter((p) => p.show_in_footer && p.footer_group === 'support').length],
+            ['consumer_policy', 'Consumer Policy', all.filter((p) => p.show_in_footer && p.footer_group === 'consumer_policy').length],
+            ['hidden', 'Hidden', all.filter((p) => !p.show_in_footer || !p.is_published).length],
+          ] as const).map(([val, lbl, count]) => {
+            const active = group === val;
+            return (
+              <button key={val} type="button" onClick={() => setGroup(val)}
+                className={clsx('inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs transition',
+                  active ? 'bg-obsidian font-medium text-obsidian-fg' : 'bg-slate-100 text-ink-soft hover:bg-slate-200')}>
+                {lbl}
+                <span className={clsx('rounded-full px-1.5 text-[10px] font-bold leading-4 tabular-nums', active ? 'bg-brand-lime text-brand-limeFg' : 'bg-white text-ink-soft')}>{count}</span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="w-full sm:w-60">
+          <Input placeholder="Filter pages…" value={search} onChange={(e) => setSearch(e.target.value)} className="py-1.5 text-xs" />
+        </div>
+      </div>
+
+      {q.isLoading ? <Spinner /> : !filtered.length ? <Empty title="No pages in this view" /> : (
+        <Table head={['Title', 'Footer column', 'URL', 'Order', '']}>
+          {filtered.map((p) => {
+            const path = p.slug === 'order-tracking' ? '/order-tracking' : `/pages/${p.slug}`;
+            const meta = GROUP_META[p.footer_group ?? 'information'];
+            return (
+              <tr key={p.id} className="hover:bg-slate-50">
+                <Td>
+                  <button type="button" onClick={() => openEdit(p)} className="font-medium text-left hover:text-brand">{p.title}</button>
+                  {!p.is_published && <Badge className="ml-2">unpublished</Badge>}
+                  {p.slug === 'order-tracking' && <span className="block text-xs text-ink-mute">Shown alongside the live order tracker</span>}
+                </Td>
+                <Td>{p.show_in_footer ? <Badge tone={meta.tone}>{meta.label}</Badge> : <Badge tone="grey">Not in footer</Badge>}</Td>
+                <Td className="text-xs text-ink-mute">
+                  <a href={`${STOREFRONT_URL}${path}`} target="_blank" rel="noreferrer" className="hover:text-brand hover:underline">{path} ↗</a>
+                </Td>
+                <Td className="tabular-nums text-xs text-ink-mute">{p.position}</Td>
+                <Td className="text-right whitespace-nowrap">
+                  <Button size="sm" variant="ghost" onClick={() => openEdit(p)}>Edit</Button>
+                  <Button size="sm" variant="ghost" className="text-red-600" onClick={() => confirm(`Delete "${p.title}"?`) && remove.mutate(p.id)}>✕</Button>
+                </Td>
+              </tr>
+            );
+          })}
+        </Table>
+      )}
+      <p className="border-t border-line px-4 py-2.5 text-xs text-ink-mute">
+        Note: <b>Blog</b> (/blog) appears automatically in the <b>Information</b> column and is managed in the <b>Blog</b> tab above; <b>Shop By</b> lists your active top-level product categories.
+      </p>
+
+      <Modal open={!!edit} onClose={() => setEdit(null)} wide title={edit?.id ? `Edit page · ${edit.title}` : 'New page'}
+        footer={<><Button onClick={() => setEdit(null)}>Cancel</Button><Button variant="primary" loading={save.isPending} onClick={() => edit && save.mutate(edit)}>Save page</Button></>}>
+        {edit && (
+          <div className="space-y-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Title">
+                <Input value={edit.title} onChange={(e) => {
+                  const title = e.target.value;
+                  setEdit({ ...edit, title, ...(slugTouched ? {} : { slug: toSlug(title) }) });
+                }} placeholder="e.g. Refund Policy" />
+              </Field>
+              <Field label="URL slug" hint={edit.slug === 'order-tracking' ? 'Renders on /order-tracking below the lookup form' : `Opens at /pages/${edit.slug || 'your-slug'}`}>
+                <Input value={edit.slug} onChange={(e) => { setSlugTouched(true); setEdit({ ...edit, slug: toSlug(e.target.value) }); }} placeholder="refund-policy" />
+              </Field>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <Field label="Footer column">
+                <Select value={edit.footer_group} onChange={(e) => setEdit({ ...edit, footer_group: e.target.value as FooterGroup })}>
+                  <option value="information">Information</option>
+                  <option value="support">Support</option>
+                  <option value="consumer_policy">Consumer Policy</option>
+                </Select>
+              </Field>
+              <Field label="Order in column" hint="Smaller numbers appear higher">
+                <Input type="number" value={edit.position} onChange={(e) => setEdit({ ...edit, position: Number(e.target.value) })} />
+              </Field>
+              <Field label="SEO summary (optional)">
+                <Input value={edit.seo_description ?? ''} onChange={(e) => setEdit({ ...edit, seo_description: e.target.value })} placeholder="Short description for Google" />
+              </Field>
+            </div>
+            <Field label={
+              <span className="flex flex-wrap items-center justify-between gap-2">
+                <span>Page content (Markdown supported)</span>
+                <span className="inline-flex gap-1 font-normal">
+                  <button type="button" onClick={() => appendMd('## Section Heading\n\nWrite your details here.')} className="rounded border border-line bg-slate-50 px-2 py-0.5 text-[11px] hover:bg-slate-100">+ Heading</button>
+                  <button type="button" onClick={() => appendMd('- First point\n- Second point')} className="rounded border border-line bg-slate-50 px-2 py-0.5 text-[11px] hover:bg-slate-100">+ Bullet list</button>
+                  <button type="button" onClick={() => appendMd('[Link text](/store)')} className="rounded border border-line bg-slate-50 px-2 py-0.5 text-[11px] hover:bg-slate-100">+ Link</button>
+                </span>
+              </span>
+            }>
+              <Textarea rows={15} className="font-mono text-[13px] leading-relaxed" value={edit.content} onChange={(e) => setEdit({ ...edit, content: e.target.value })} />
+            </Field>
+            <div className="flex flex-wrap gap-6 pt-1">
+              <Toggle checked={edit.is_published} onChange={(v) => setEdit({ ...edit, is_published: v })} label="Published (visible on website)" />
+              <Toggle checked={edit.show_in_footer} onChange={(v) => setEdit({ ...edit, show_in_footer: v })} label="Show link in footer" />
+            </div>
+            <ErrorNote error={save.error} />
+          </div>
+        )}
       </Modal>
     </Card>
   );

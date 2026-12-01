@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { Badge, Button, clsx, ErrorNote, Field, Input, Spinner } from './components/ui.tsx';
 import { api, post } from './lib/api.ts';
@@ -38,8 +38,26 @@ const NAV: { to: string; label: string; icon: string; perm?: string; badge?: 'in
   { to: '/settings', label: 'Settings', icon: '⚙', perm: 'settings:read' },
 ];
 
+function toRgbChannels(hex: string | undefined, fallback: string) {
+  const s = (hex ?? '').trim().replace(/^#/, '');
+  const full = s.length === 3 ? s.split('').map((c) => c + c).join('') : s;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) return fallback;
+  const n = parseInt(full, 16);
+  return `${(n >> 16) & 255} ${(n >> 8) & 255} ${n & 255}`;
+}
+
 export function App() {
   const me = useQuery({ queryKey: ['me'], queryFn: () => api<Me>('/admin/auth/me'), retry: false });
+  const pub = useQuery({ queryKey: ['public-theme'], queryFn: () => api<{ theme?: Record<string, string> }>('/store/settings') });
+  useEffect(() => {
+    const t = pub.data?.theme;
+    if (!t) return;
+    const root = document.documentElement.style;
+    root.setProperty('--admin-primary', toRgbChannels(t.primary_color, '121 214 1'));
+    root.setProperty('--admin-primary-fg', toRgbChannels(t.primary_text_color, '20 25 11'));
+    root.setProperty('--admin-secondary', toRgbChannels(t.secondary_color, '21 21 23'));
+    root.setProperty('--admin-secondary-fg', toRgbChannels(t.secondary_text_color, '255 255 255'));
+  }, [pub.data]);
   if (me.isLoading) return <Spinner className="pt-40" />;
   if (!me.data) return <SignIn />;
   return <MeProvider me={me.data}><Shell /></MeProvider>;
@@ -62,8 +80,14 @@ function SignIn() {
     } catch (x) { setErr(x); } finally { setBusy(false); }
   };
   return (
-    <div className="flex min-h-screen items-center justify-center p-4">
+    <div className="flex min-h-screen items-center justify-center bg-canvas p-4">
       <form onSubmit={submit} className="w-full max-w-sm space-y-4 rounded-2xl border border-line bg-white p-7 shadow-sm">
+        <div className="flex items-center gap-2.5 pb-1">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-obsidian text-sm font-bold text-brand-lime shadow-sm">
+            <span className="h-3.5 w-3.5 rounded-full bg-brand-lime" />
+          </div>
+          <span className="text-sm font-semibold tracking-tight text-ink">Smart Commerce</span>
+        </div>
         <div>
           <h1 className="text-lg font-semibold">{first ? 'Set up your store' : 'Sign in'}</h1>
           <p className="text-sm text-ink-mute">{first ? 'Create the owner account. You can invite your team afterwards.' : 'Welcome back.'}</p>
@@ -92,32 +116,47 @@ function Shell() {
   const guard = (perm: string, el: ReactNode) => (can(perm) ? el : <Navigate to="/" />);
   const full = loc.pathname.startsWith('/inbox');
   return (
-    <div className="flex min-h-screen">
-      <aside className={clsx('no-print fixed inset-y-0 left-0 z-40 w-56 shrink-0 border-r border-line bg-white transition-transform md:static md:translate-x-0', open ? 'translate-x-0' : '-translate-x-full')}>
-        <div className="flex h-14 items-center gap-2 border-b border-line px-4">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-brand text-sm font-bold text-white">S</div>
-          <span className="font-semibold">Store admin</span>
+    <div className="flex min-h-screen bg-canvas">
+      <aside className={clsx('no-print fixed inset-y-0 left-0 z-40 flex w-56 shrink-0 flex-col border-r border-[#2A2B2F] bg-[#151517] text-white transition-transform md:static md:translate-x-0', open ? 'translate-x-0' : '-translate-x-full')}>
+        <div className="flex h-14 items-center gap-2.5 border-b border-[#2A2B2F] px-4">
+          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-brand-lime text-sm font-extrabold text-brand-limeFg">S</div>
+          <span className="font-semibold tracking-tight text-white">Store admin</span>
         </div>
-        <nav className="space-y-0.5 p-2">
-          {nav.map((n) => (
-            <NavLink key={n.to} to={n.to} end={n.to === '/'} onClick={() => setOpen(false)}
-              className={({ isActive }) => clsx('flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm', isActive ? 'bg-brand-soft font-medium text-brand-dark' : 'text-ink-soft hover:bg-slate-100')}>
-              <span className="w-4 text-center text-ink-mute">{n.icon}</span>
-              <span className="flex-1">{n.label}</span>
-              {badge(n.badge) > 0 && <Badge tone="red">{badge(n.badge)}</Badge>}
-            </NavLink>
-          ))}
+        <nav className="flex-1 space-y-0.5 overflow-y-auto p-2">
+          {nav.map((n) => {
+            const count = badge(n.badge);
+            return (
+              <NavLink key={n.to} to={n.to} end={n.to === '/'} onClick={() => setOpen(false)}
+                className={({ isActive }) => clsx('flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm transition-colors',
+                  isActive ? 'bg-[#263319] font-medium text-brand-onDark ring-1 ring-inset ring-brand-lime/25' : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white')}>
+                {({ isActive }) => (
+                  <>
+                    <span className={clsx('w-4 text-center', isActive ? 'text-brand-lime' : 'text-zinc-500')}>{n.icon}</span>
+                    <span className="flex-1">{n.label}</span>
+                    {count > 0 && (
+                      <span className={clsx('rounded-full px-2 py-0.5 text-[11px] font-bold leading-none tabular-nums',
+                        isActive || n.badge === 'inbox' ? 'bg-brand-lime text-brand-limeFg' : 'bg-white/15 text-zinc-200')}>
+                        {count}
+                      </span>
+                    )}
+                  </>
+                )}
+              </NavLink>
+            );
+          })}
         </nav>
-        <div className="absolute bottom-0 w-full border-t border-line p-3 text-sm">
-          <div className="truncate font-medium">{me.user.name}</div>
-          <div className="truncate text-xs text-ink-mute">{me.user.email}</div>
-          <button className="mt-1 text-xs text-brand" onClick={async () => { await post('/admin/auth/logout'); qc.clear(); location.href = '/'; }}>Sign out</button>
+        <div className="border-t border-[#2A2B2F] p-3 text-sm">
+          <div className="truncate font-medium text-zinc-100">{me.user.name}</div>
+          <div className="truncate text-xs text-zinc-400">{me.user.email}</div>
+          <button className="mt-1 text-xs font-medium text-brand-onDark hover:underline" onClick={async () => { await post('/admin/auth/logout'); qc.clear(); location.href = '/'; }}>Sign out</button>
         </div>
       </aside>
-      {open && <div className="fixed inset-0 z-30 bg-slate-900/30 md:hidden" onClick={() => setOpen(false)} />}
+      {open && <div className="fixed inset-0 z-30 bg-black/50 md:hidden" onClick={() => setOpen(false)} />}
       <main className="min-w-0 flex-1">
-        <div className="no-print flex h-14 items-center border-b border-line bg-white px-4 md:hidden">
-          <button onClick={() => setOpen(true)} className="rounded p-1.5 hover:bg-slate-100" aria-label="Menu">☰</button>
+        <div className="no-print flex h-14 items-center gap-2.5 border-b border-[#2A2B2F] bg-[#151517] px-4 text-white md:hidden">
+          <button onClick={() => setOpen(true)} className="rounded p-1.5 text-zinc-200 hover:bg-white/10" aria-label="Menu">☰</button>
+          <div className="flex h-6 w-6 items-center justify-center rounded-md bg-brand-lime text-xs font-extrabold text-brand-limeFg">S</div>
+          <span className="text-sm font-semibold">Store admin</span>
         </div>
         <div className={clsx(full ? '' : 'mx-auto max-w-7xl p-4 md:p-6')}>
           <Routes>

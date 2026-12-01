@@ -7,6 +7,7 @@ import { newId, slugify } from '../../lib/ids.ts';
 import { normalizePhone } from '../../lib/phone.ts';
 import { parse, qInt, requireStaff } from '../../http.ts';
 import { listProducts, publicProduct } from '../catalog/service.ts';
+import { ensureDefaultPages } from './default-pages.ts';
 
 const SECTION_TYPES = ['hero_carousel', 'featured_categories', 'product_showcase', 'brand_showcase', 'review_showcase', 'banner', 'rich_text'] as const;
 const Section = z.object({
@@ -26,9 +27,12 @@ const Post = z.object({
   status: z.enum(['draft', 'published']).default('draft'), published_at: z.coerce.date().nullable().optional(), category_ids: z.array(z.string()).max(10).default([]),
   seo_title: z.string().max(200).nullable().optional(), seo_description: z.string().max(500).nullable().optional(),
 });
+const FOOTER_GROUPS = ['information', 'support', 'consumer_policy'] as const;
 const Page = z.object({
   slug: z.string().trim().min(1).max(80).regex(/^[a-z0-9-]+$/), title: z.string().trim().min(1).max(200), content: z.string().max(200_000).default(''),
-  is_published: z.boolean().default(true), show_in_footer: z.boolean().default(true), position: z.number().int().default(0), seo_description: z.string().max(500).nullable().optional(),
+  is_published: z.boolean().default(true), show_in_footer: z.boolean().default(true),
+  footer_group: z.enum(FOOTER_GROUPS).default('information'),
+  position: z.number().int().default(0), seo_description: z.string().max(500).nullable().optional(),
 });
 const ReviewIn = z.object({
   author_name: z.string().trim().min(1).max(80), rating: z.number().int().min(1).max(5), title: z.string().trim().max(150).optional(),
@@ -164,28 +168,39 @@ export function registerContentRoutes(app: FastifyInstance, ctx: Ctx) {
   });
 
   // ----- pages -----
-  app.get('/admin/pages', R, async () => ({ pages: (await db.query('SELECT * FROM pages ORDER BY position, title')).rows }));
+  app.get('/admin/pages', R, async () => ({ pages: (await db.query('SELECT * FROM pages ORDER BY footer_group, position, title')).rows }));
   app.post('/admin/pages', W, async (req) => {
     const b = parse(Page, req.body);
     const id = newId('page');
-    await db.query(`INSERT INTO pages (id, slug, title, content, is_published, show_in_footer, position, seo_description) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [id, b.slug, b.title, b.content, b.is_published, b.show_in_footer, b.position, b.seo_description ?? null]).catch((e: Error) => {
+    await db.query(`INSERT INTO pages (id, slug, title, content, is_published, show_in_footer, footer_group, position, seo_description) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [id, b.slug, b.title, b.content, b.is_published, b.show_in_footer, b.footer_group, b.position, b.seo_description ?? null]).catch((e: Error) => {
       if (/unique/i.test(e.message)) throw badRequest('slug_taken', 'Another page uses this URL');
       throw e;
     });
     return { id };
   });
+  app.post('/admin/pages/seed-defaults', W, async () => {
+    await db.tx((tx) => ensureDefaultPages(tx));
+    return { ok: true };
+  });
   app.post('/admin/pages/:id', W, async (req) => {
     const b = parse(Page, req.body);
-    await db.query(`UPDATE pages SET slug = $2, title = $3, content = $4, is_published = $5, show_in_footer = $6, position = $7, seo_description = $8, updated_at = now() WHERE id = $1`,
-      [pid(req), b.slug, b.title, b.content, b.is_published, b.show_in_footer, b.position, b.seo_description ?? null]);
+    await db.query(`UPDATE pages SET slug = $2, title = $3, content = $4, is_published = $5, show_in_footer = $6, footer_group = $7, position = $8, seo_description = $9, updated_at = now() WHERE id = $1`,
+      [pid(req), b.slug, b.title, b.content, b.is_published, b.show_in_footer, b.footer_group, b.position, b.seo_description ?? null]).catch((e: Error) => {
+      if (/unique/i.test(e.message)) throw badRequest('slug_taken', 'Another page uses this URL');
+      throw e;
+    });
     return { ok: true };
   });
   app.delete('/admin/pages/:id', W, async (req) => { await db.query('DELETE FROM pages WHERE id = $1', [pid(req)]); return { ok: true }; });
-  app.get('/store/pages', async () => ({ pages: (await db.query('SELECT slug, title, show_in_footer FROM pages WHERE is_published ORDER BY position, title')).rows }));
-  app.get('/store/pages/:slug', async (req) => {
+  app.get('/store/pages', async (_req, reply) => {
+    reply.header('Cache-Control', 'no-cache');
+    return { pages: (await db.query('SELECT slug, title, show_in_footer, footer_group, position FROM pages WHERE is_published ORDER BY position, title')).rows };
+  });
+  app.get('/store/pages/:slug', async (req, reply) => {
     const p = (await db.query('SELECT slug, title, content, seo_description, updated_at FROM pages WHERE slug = $1 AND is_published', [(req.params as { slug: string }).slug])).rows[0];
     if (!p) throw notFound('No such page');
+    reply.header('Cache-Control', 'no-cache');
     return { page: p };
   });
 

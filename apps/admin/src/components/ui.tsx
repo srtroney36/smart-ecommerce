@@ -4,7 +4,7 @@ import { useEffect, type ButtonHTMLAttributes, type InputHTMLAttributes, type Re
 
 export { clsx };
 
-type Variant = 'primary' | 'secondary' | 'ghost' | 'danger';
+type Variant = 'primary' | 'dark' | 'secondary' | 'ghost' | 'danger';
 export function Button({ variant = 'secondary', size = 'md', loading, className, children, ...p }:
   ButtonHTMLAttributes<HTMLButtonElement> & { variant?: Variant; size?: 'sm' | 'md'; loading?: boolean }) {
   return (
@@ -13,8 +13,9 @@ export function Button({ variant = 'secondary', size = 'md', loading, className,
       disabled={p.disabled || loading}
       className={clsx('inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap',
         size === 'sm' ? 'px-2.5 py-1 text-xs' : 'px-3.5 py-2 text-sm',
-        variant === 'primary' && 'bg-brand text-white hover:bg-brand-dark shadow-sm',
-        variant === 'secondary' && 'bg-white text-ink border border-line hover:bg-slate-50 shadow-sm',
+        variant === 'primary' && 'bg-brand-lime text-brand-limeFg font-semibold hover:brightness-95 shadow-sm',
+        variant === 'dark' && 'bg-obsidian text-obsidian-fg hover:opacity-90 shadow-sm',
+        variant === 'secondary' && 'bg-white text-ink border border-line hover:bg-slate-100 shadow-sm',
         variant === 'ghost' && 'text-ink-soft hover:bg-slate-100',
         variant === 'danger' && 'bg-red-600 text-white hover:bg-red-700 shadow-sm', className)}
     >
@@ -24,7 +25,7 @@ export function Button({ variant = 'secondary', size = 'md', loading, className,
   );
 }
 
-const field = 'w-full rounded-lg border border-line bg-white px-3 py-2 text-sm outline-none focus:border-brand focus:ring-2 focus:ring-brand/15 disabled:bg-slate-50';
+const field = 'w-full rounded-lg border border-line bg-white px-3 py-2 text-sm outline-none focus:border-brand focus:ring-2 focus:ring-brand-lime/25 disabled:bg-slate-50';
 export const Input = ({ className, ...p }: InputHTMLAttributes<HTMLInputElement>) => <input {...p} className={clsx(field, className)} />;
 export const Textarea = ({ className, ...p }: TextareaHTMLAttributes<HTMLTextAreaElement>) => <textarea {...p} className={clsx(field, 'min-h-[80px]', className)} />;
 export const Select = ({ className, children, ...p }: SelectHTMLAttributes<HTMLSelectElement>) => <select {...p} className={clsx(field, 'pr-8', className)}>{children}</select>;
@@ -43,7 +44,7 @@ export function Toggle({ checked, onChange, label, hint, disabled }: { checked: 
   return (
     <label className={clsx('flex items-start gap-3', disabled ? 'opacity-50' : 'cursor-pointer')}>
       <button type="button" role="switch" aria-checked={checked} disabled={disabled} onClick={() => onChange(!checked)}
-        className={clsx('mt-0.5 relative h-5 w-9 shrink-0 rounded-full transition', checked ? 'bg-brand' : 'bg-slate-300')}>
+        className={clsx('mt-0.5 relative h-5 w-9 shrink-0 rounded-full transition', checked ? 'bg-brand-lime' : 'bg-slate-300')}>
         <span className={clsx('absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition', checked ? 'left-[18px]' : 'left-0.5')} />
       </button>
       {(label || hint) && <span><span className="block text-sm">{label}</span>{hint && <span className="block text-xs text-ink-mute">{hint}</span>}</span>}
@@ -66,8 +67,8 @@ export function Card({ title, actions, children, className, padded = true }: { t
 }
 
 const TONES = {
-  grey: 'bg-slate-100 text-slate-700', blue: 'bg-blue-50 text-blue-700', green: 'bg-emerald-50 text-emerald-700', orange: 'bg-amber-50 text-amber-800',
-  red: 'bg-red-50 text-red-700', purple: 'bg-violet-50 text-violet-700', brand: 'bg-brand-soft text-brand-dark',
+  grey: 'bg-slate-100 text-slate-700', blue: 'bg-sky-50 text-sky-800', green: 'bg-[#EAF9D6] text-[#2F5B06]', orange: 'bg-amber-50 text-amber-800',
+  red: 'bg-red-50 text-red-700', purple: 'bg-purple-50 text-purple-700', brand: 'bg-brand-soft text-brand-dark ring-1 ring-inset ring-brand-border/70',
 } as const;
 export type Tone = keyof typeof TONES;
 export const Badge = ({ tone = 'grey', children, className }: { tone?: Tone; children: ReactNode; className?: string }) =>
@@ -95,7 +96,7 @@ export function Modal({ open, onClose, title, children, footer, wide }: { open: 
   }, [open, onClose]);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-900/40 p-4 pt-[8vh]" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-obsidian/45 p-4 pt-[8vh]" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className={clsx('w-full rounded-xl bg-white shadow-xl', wide ? 'max-w-3xl' : 'max-w-lg')}>
         <header className="flex items-center justify-between border-b border-line px-5 py-3">
           <h3 className="font-semibold">{title}</h3>
@@ -114,9 +115,9 @@ export function Tabs<T extends string>({ value, onChange, tabs }: { value: T; on
       {tabs.map((t) => (
         <button key={t.value} onClick={() => onChange(t.value)}
           className={clsx('-mb-px flex items-center gap-2 whitespace-nowrap border-b-2 px-3 py-2 text-sm transition',
-            value === t.value ? 'border-brand font-medium text-ink' : 'border-transparent text-ink-mute hover:text-ink')}>
+            value === t.value ? 'border-brand-lime font-semibold text-ink' : 'border-transparent text-ink-mute hover:text-ink')}>
           {t.label}
-          {t.count !== undefined && t.count !== null && <span className={clsx('rounded-full px-1.5 text-xs', value === t.value ? 'bg-brand text-white' : 'bg-slate-100')}>{t.count}</span>}
+          {t.count !== undefined && t.count !== null && <span className={clsx('rounded-full px-1.5 text-xs tabular-nums', value === t.value ? 'bg-brand-lime font-semibold text-brand-limeFg' : 'bg-slate-100 text-ink-soft')}>{t.count}</span>}
           {t.hint && <span className="text-xs text-ink-faint">{t.hint}</span>}
         </button>
       ))}
@@ -125,7 +126,7 @@ export function Tabs<T extends string>({ value, onChange, tabs }: { value: T; on
 }
 
 export const Spinner = ({ className }: { className?: string }) =>
-  <div className={clsx('flex justify-center py-10', className)}><span className="h-6 w-6 animate-spin rounded-full border-2 border-brand border-r-transparent" /></div>;
+  <div className={clsx('flex justify-center py-10', className)}><span className="h-6 w-6 animate-spin rounded-full border-2 border-brand-lime border-r-transparent" /></div>;
 
 export const Empty = ({ title, children }: { title: ReactNode; children?: ReactNode }) =>
   <div className="py-12 text-center"><p className="font-medium">{title}</p>{children && <div className="mt-1 text-sm text-ink-mute">{children}</div>}</div>;
@@ -139,7 +140,7 @@ export function Stat({ label, value, hint, tone }: { label: ReactNode; value: Re
   return (
     <div className="rounded-xl border border-line bg-white p-4 shadow-sm">
       <div className="text-xs font-medium uppercase tracking-wide text-ink-mute">{label}</div>
-      <div className={clsx('mt-1 text-2xl font-semibold tabular-nums', tone === 'good' && 'text-emerald-600', tone === 'bad' && 'text-red-600')}>{value}</div>
+      <div className={clsx('mt-1 text-2xl font-semibold tabular-nums', tone === 'good' && 'text-brand', tone === 'bad' && 'text-red-600')}>{value}</div>
       {hint && <div className="mt-0.5 text-xs text-ink-mute">{hint}</div>}
     </div>
   );

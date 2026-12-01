@@ -19,12 +19,13 @@ const setPath = (o: any, p: string, v: unknown): any => { const [k, ...rest] = p
 const SECTIONS: { key: string; title: string; perm?: string; fields?: F[]; render?: () => ReactNode }[] = [
   { key: 'store', title: 'Store', fields: [
     { path: 'name', label: 'Store name' }, { path: 'tagline', label: 'Tagline' }, { path: 'logo_url', label: 'Logo', kind: 'image' }, { path: 'favicon_url', label: 'Favicon', kind: 'image' },
-    { path: 'primary_color', label: 'Brand colour', kind: 'color' }, { path: 'announcement', label: 'Announcement bar', hint: 'A line across the top of the website. Empty hides it.' },
+    { path: 'announcement', label: 'Announcement bar', hint: 'A line across the top of the website. Empty hides it.' },
     { path: 'order_phone', label: '"Call to order" number' }, { path: 'hotline', label: 'Hotline' }, { path: 'whatsapp', label: 'WhatsApp number' }, { path: 'email', label: 'Email' },
     { path: 'address', label: 'Address', kind: 'textarea' }, { path: 'social.facebook', label: 'Facebook page URL' }, { path: 'social.instagram', label: 'Instagram URL' },
     { path: 'social.tiktok', label: 'TikTok URL' }, { path: 'social.youtube', label: 'YouTube URL' },
     { path: 'invoice_phone', label: 'Phone on invoices', hint: 'Blank: the hotline' }, { path: 'invoice_address', label: 'Address on invoices', kind: 'textarea' },
   ] },
+  { key: 'theme', title: 'Theme & colours', render: () => <ThemeEditor /> },
   { key: 'checkout', title: 'Checkout & payments', fields: [
     { path: 'methods.cod', label: 'Cash on delivery', kind: 'bool' },
     { path: 'methods.sslcommerz', label: 'SSLCommerz (cards, bKash, Nagad, Rocket)', kind: 'bool', needs: 'payments.sslcommerz', hint: 'Needs SSLCOMMERZ_STORE_ID and SSLCOMMERZ_STORE_PASSWORD on the server' },
@@ -83,7 +84,7 @@ export function Settings() {
       <PageHeader title="Settings" />
       <div className="grid gap-4 md:grid-cols-[200px_1fr]">
         <nav className="space-y-0.5">{sections.map((x) => (
-          <button key={x.key} onClick={() => setParams({ s: x.key })} className={clsx('block w-full rounded-lg px-3 py-1.5 text-left text-sm', x.key === s.key ? 'bg-white font-medium shadow-sm' : 'text-ink-soft hover:bg-white/60')}>{x.title}</button>
+          <button key={x.key} onClick={() => setParams({ s: x.key })} className={clsx('block w-full rounded-lg px-3 py-1.5 text-left text-sm transition-colors', x.key === s.key ? 'bg-obsidian font-medium text-white shadow-sm' : 'text-ink-soft hover:bg-slate-100')}>{x.title}</button>
         ))}</nav>
         <div>{s.render ? s.render() : !all.data ? <Spinner /> : <SectionForm key={s.key} section={s.key} title={s.title} fields={s.fields!} data={all.data} />}</div>
       </div>
@@ -111,7 +112,7 @@ function SectionForm({ section, title, fields, data }: { section: string; title:
               {f.kind === 'textarea' ? <Textarea value={val ?? ''} onChange={(e) => set(e.target.value)} />
                 : f.kind === 'number' ? <Input type="number" value={val ?? 0} onChange={(e) => set(Number(e.target.value))} />
                 : f.kind === 'select' ? <Select value={val} onChange={(e) => set(e.target.value)}>{f.options!.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</Select>
-                : f.kind === 'color' ? <div className="flex gap-2"><input type="color" value={val || '#111827'} onChange={(e) => set(e.target.value)} className="h-9 w-12 rounded border border-line" /><Input value={val ?? ''} onChange={(e) => set(e.target.value)} /></div>
+                : f.kind === 'color' ? <div className="flex gap-2"><input type="color" value={val || '#79d601'} onChange={(e) => set(e.target.value)} className="h-9 w-12 rounded border border-line" /><Input value={val ?? ''} onChange={(e) => set(e.target.value)} /></div>
                 : f.kind === 'image' ? <div className="flex items-center gap-2">{val && <img src={val} alt="" className="h-9 w-9 rounded object-contain" />}<Input value={val ?? ''} onChange={(e) => set(e.target.value)} />
                   <label className="cursor-pointer text-sm text-brand">Upload<input type="file" accept="image/*" className="hidden" onChange={async (e) => { if (e.target.files?.length) set((await upload(e.target.files, 'content'))[0].url); }} /></label></div>
                 : <Input value={val ?? ''} onChange={(e) => set(e.target.value)} />}
@@ -121,6 +122,233 @@ function SectionForm({ section, title, fields, data }: { section: string; title:
       </div>
       <ErrorNote error={save.error} />{save.isSuccess && <p className="mt-2 text-sm text-emerald-700">Saved.</p>}
     </Card>
+  );
+}
+
+type ThemeData = {
+  primary_color: string;
+  primary_text_color: string;
+  secondary_color: string;
+  secondary_text_color: string;
+  header_custom: boolean;
+  header_bg_color: string;
+  header_text_color: string;
+  show_category_bar: boolean;
+  category_bar_custom: boolean;
+  category_bar_bg_color: string;
+  category_bar_text_color: string;
+  footer_custom: boolean;
+  footer_bg_color: string;
+  footer_text_color: string;
+};
+
+const THEME_PRESETS: { name: string; values: ThemeData }[] = [
+  {
+    name: 'Open Commerce (Lime & Dark)',
+    values: {
+      primary_color: '#79d601', primary_text_color: '#14190b',
+      secondary_color: '#18181a', secondary_text_color: '#ffffff',
+      header_custom: true, header_bg_color: '#18181a', header_text_color: '#ffffff',
+      show_category_bar: true, category_bar_custom: true, category_bar_bg_color: '#232326', category_bar_text_color: '#e4e4e7',
+      footer_custom: true, footer_bg_color: '#f2f1ec', footer_text_color: '#141513',
+    },
+  },
+  {
+    name: 'Light & Lime',
+    values: {
+      primary_color: '#79d601', primary_text_color: '#14190b',
+      secondary_color: '#18181a', secondary_text_color: '#ffffff',
+      header_custom: true, header_bg_color: '#ffffff', header_text_color: '#141513',
+      show_category_bar: true, category_bar_custom: true, category_bar_bg_color: '#f2f1ec', category_bar_text_color: '#141513',
+      footer_custom: true, footer_bg_color: '#18181a', footer_text_color: '#f4f4f5',
+    },
+  },
+  {
+    name: 'Classic Dark & Gold',
+    values: {
+      primary_color: '#f59e0b', primary_text_color: '#141513',
+      secondary_color: '#111827', secondary_text_color: '#ffffff',
+      header_custom: true, header_bg_color: '#ffffff', header_text_color: '#111827',
+      show_category_bar: true, category_bar_custom: true, category_bar_bg_color: '#111827', category_bar_text_color: '#ffffff',
+      footer_custom: true, footer_bg_color: '#111827', footer_text_color: '#e5e7eb',
+    },
+  },
+  {
+    name: 'Forest & Cream',
+    values: {
+      primary_color: '#15803d', primary_text_color: '#ffffff',
+      secondary_color: '#14532d', secondary_text_color: '#ffffff',
+      header_custom: true, header_bg_color: '#14532d', header_text_color: '#ffffff',
+      show_category_bar: true, category_bar_custom: true, category_bar_bg_color: '#052e16', category_bar_text_color: '#dcfce7',
+      footer_custom: true, footer_bg_color: '#f2f1ec', footer_text_color: '#14532d',
+    },
+  },
+];
+
+const pickerHex = (v: string, fallback: string) => (/^#[0-9a-fA-F]{6}$/.test((v ?? '').trim()) ? v.trim() : fallback);
+
+function ColorPair({ bgLabel, bgValue, onBg, fgLabel, fgValue, onFg, disabled }: {
+  bgLabel: string; bgValue: string; onBg: (v: string) => void;
+  fgLabel: string; fgValue: string; onFg: (v: string) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div className={clsx('grid gap-3 sm:grid-cols-2', disabled && 'pointer-events-none opacity-45')}>
+      <Field label={bgLabel}>
+        <div className="flex items-center gap-2">
+          <input type="color" value={pickerHex(bgValue, '#18181a')} onChange={(e) => onBg(e.target.value)} disabled={disabled}
+            className="h-9 w-12 shrink-0 cursor-pointer rounded-lg border border-line bg-white p-0.5" />
+          <Input value={bgValue} onChange={(e) => onBg(e.target.value)} placeholder="#000000" disabled={disabled} />
+        </div>
+      </Field>
+      <Field label={fgLabel}>
+        <div className="flex items-center gap-2">
+          <input type="color" value={pickerHex(fgValue, '#ffffff')} onChange={(e) => onFg(e.target.value)} disabled={disabled}
+            className="h-9 w-12 shrink-0 cursor-pointer rounded-lg border border-line bg-white p-0.5" />
+          <Input value={fgValue} onChange={(e) => onFg(e.target.value)} placeholder="#ffffff" disabled={disabled} />
+        </div>
+      </Field>
+    </div>
+  );
+}
+
+function ThemeEditor() {
+  const qc = useQueryClient();
+  const can = useCan();
+  const q = useQuery({ queryKey: ['settings', 'theme'], queryFn: () => api<{ theme: ThemeData }>('/admin/settings/theme') });
+  const [v, setV] = useState<ThemeData | null>(null);
+  useEffect(() => { if (q.data && !v) setV(q.data.theme); }, [q.data]);
+  const save = useMutation({
+    mutationFn: async () => {
+      await post('/admin/settings/theme', v);
+      await post('/admin/settings/store', { primary_color: v!.primary_color }).catch(() => {});
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['settings'] });
+      qc.invalidateQueries({ queryKey: ['public-theme'] });
+    },
+  });
+  if (!v) return <Spinner />;
+  const w = can('settings:write');
+  const set = (patch: Partial<ThemeData>) => setV({ ...v, ...patch });
+
+  const headerBg = v.header_custom ? v.header_bg_color : '#ffffff';
+  const headerFg = v.header_custom ? v.header_text_color : '#141513';
+  const catBg = v.category_bar_custom ? v.category_bar_bg_color : v.secondary_color;
+  const catFg = v.category_bar_custom ? v.category_bar_text_color : v.secondary_text_color;
+  const footerBg = v.footer_custom ? v.footer_bg_color : '#f2f1ec';
+  const footerFg = v.footer_custom ? v.footer_text_color : '#141513';
+
+  return (
+    <div className="space-y-4">
+      <Card title="Theme & colours" actions={<Button variant="primary" disabled={!w} loading={save.isPending} onClick={() => save.mutate()}>Save colours</Button>}>
+        <div className="space-y-6">
+          {/* Quick presets */}
+          <div>
+            <div className="mb-2 text-xs font-medium text-ink-soft">Quick presets</div>
+            <div className="flex flex-wrap gap-2">
+              {THEME_PRESETS.map((p) => (
+                <button key={p.name} type="button" disabled={!w} onClick={() => setV({ ...p.values })}
+                  className="inline-flex items-center gap-2 rounded-full border border-line bg-white px-3 py-1.5 text-xs font-medium text-ink transition hover:border-ink disabled:opacity-50">
+                  <span className="h-3 w-3 rounded-full border border-black/10" style={{ backgroundColor: p.values.primary_color }} />
+                  <span className="h-3 w-3 -ml-1 rounded-full border border-black/10" style={{ backgroundColor: p.values.header_bg_color }} />
+                  {p.name}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Live preview */}
+          <div>
+            <div className="mb-2 text-xs font-medium text-ink-soft">Live preview</div>
+            <div className="overflow-hidden rounded-xl border border-line shadow-sm">
+              <div className="flex items-center justify-between px-4 py-2.5 text-xs" style={{ backgroundColor: headerBg, color: headerFg }}>
+                <span className="inline-flex items-center gap-2 font-semibold">
+                  <span className="flex h-5 w-5 items-center justify-center rounded text-[10px] font-extrabold" style={{ backgroundColor: v.primary_color, color: v.primary_text_color }}>S</span>
+                  My Store
+                </span>
+                <span className="hidden rounded-full px-3 py-1 text-[11px] opacity-70 sm:inline-block" style={{ border: '1px solid currentColor' }}>Search products…</span>
+                <span className="rounded-full px-2.5 py-1 text-[11px] font-semibold" style={{ backgroundColor: v.primary_color, color: v.primary_text_color }}>Shop Now</span>
+              </div>
+              {v.show_category_bar && (
+                <div className="flex items-center gap-4 px-4 py-1.5 text-[11px] font-medium" style={{ backgroundColor: catBg, color: catFg, borderTop: '1px solid rgba(128,128,128,0.18)' }}>
+                  <span className="inline-flex items-center gap-1 font-semibold"><span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: v.primary_color }} />All Products</span>
+                  <span className="opacity-85">Vases & Pots</span>
+                  <span className="opacity-85">Wall Decor</span>
+                  <span className="opacity-85">Lighting</span>
+                </div>
+              )}
+              <div className="flex flex-wrap items-center justify-between gap-3 bg-[#FAF9F5] p-4">
+                <div>
+                  <div className="text-xs font-semibold text-[#141513]">Sample Product Card · ৳850</div>
+                  <div className="text-[11px] text-[#6B6E67]">Primary & secondary button colours on your storefront</div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="rounded-lg px-3 py-1.5 text-xs font-semibold" style={{ backgroundColor: v.secondary_color, color: v.secondary_text_color }}>Add to Cart</span>
+                  <span className="rounded-lg px-3 py-1.5 text-xs font-semibold" style={{ backgroundColor: v.primary_color, color: v.primary_text_color }}>Buy Now</span>
+                </div>
+              </div>
+              <div className="flex items-center justify-between px-4 py-2.5 text-[11px]" style={{ backgroundColor: footerBg, color: footerFg, borderTop: '1px solid rgba(128,128,128,0.15)' }}>
+                <span className="font-medium">© My Store</span>
+                <span className="opacity-75">Information · Support · Policies</span>
+              </div>
+            </div>
+          </div>
+
+          {/* 1. Primary & Secondary */}
+          <div className="space-y-3 border-t border-line pt-4">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-ink-mute">Primary & secondary colours</h4>
+            <ColorPair
+              bgLabel="Primary colour (Buy Now, Checkout, badges)" bgValue={v.primary_color} onBg={(x) => set({ primary_color: x })}
+              fgLabel="Text colour on primary" fgValue={v.primary_text_color} onFg={(x) => set({ primary_text_color: x })}
+            />
+            <ColorPair
+              bgLabel="Secondary colour (Add to Cart, dark pills, chat)" bgValue={v.secondary_color} onBg={(x) => set({ secondary_color: x })}
+              fgLabel="Text colour on secondary" fgValue={v.secondary_text_color} onFg={(x) => set({ secondary_text_color: x })}
+            />
+          </div>
+
+          {/* 2. Header */}
+          <div className="space-y-3 border-t border-line pt-4">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-ink-mute">Header</h4>
+            <Toggle checked={v.header_custom} onChange={(x) => set({ header_custom: x })}
+              label="Use custom header colour" hint="When off, uses a clean white header with dark text." />
+            <ColorPair disabled={!v.header_custom}
+              bgLabel="Header background colour" bgValue={v.header_bg_color} onBg={(x) => set({ header_bg_color: x })}
+              fgLabel="Header text & icon colour" fgValue={v.header_text_color} onFg={(x) => set({ header_text_color: x })}
+            />
+          </div>
+
+          {/* 3. Category bar */}
+          <div className="space-y-3 border-t border-line pt-4">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-ink-mute">Header category bar</h4>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Toggle checked={v.show_category_bar} onChange={(x) => set({ show_category_bar: x })}
+                label="Show category bar under header" hint="Displays product categories across the top of the storefront." />
+              <Toggle checked={v.category_bar_custom} disabled={!v.show_category_bar} onChange={(x) => set({ category_bar_custom: x })}
+                label="Use custom category bar colour" hint="When off, uses your Secondary colour." />
+            </div>
+            <ColorPair disabled={!v.show_category_bar || !v.category_bar_custom}
+              bgLabel="Category bar background colour" bgValue={v.category_bar_bg_color} onBg={(x) => set({ category_bar_bg_color: x })}
+              fgLabel="Category bar text colour" fgValue={v.category_bar_text_color} onFg={(x) => set({ category_bar_text_color: x })}
+            />
+          </div>
+
+          {/* 4. Footer */}
+          <div className="space-y-3 border-t border-line pt-4">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-ink-mute">Footer</h4>
+            <Toggle checked={v.footer_custom} onChange={(x) => set({ footer_custom: x })}
+              label="Use custom footer colour" hint="When off, uses the warm cream footer with dark text." />
+            <ColorPair disabled={!v.footer_custom}
+              bgLabel="Footer background colour" bgValue={v.footer_bg_color} onBg={(x) => set({ footer_bg_color: x })}
+              fgLabel="Footer text colour" fgValue={v.footer_text_color} onFg={(x) => set({ footer_text_color: x })}
+            />
+          </div>
+        </div>
+        <ErrorNote error={save.error} />
+        {save.isSuccess && <p className="mt-3 text-sm font-medium text-brand">Theme colours saved.</p>}
+      </Card>
+    </div>
   );
 }
 

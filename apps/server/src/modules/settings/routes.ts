@@ -62,7 +62,7 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: Ctx) {
     };
     const channels = await ctx.settings.get('channels');
     out.chat = { enabled: channels.web.enabled, greeting: channels.web.greeting, color: channels.web.color };
-    reply.header('Cache-Control', 'public, max-age=60');
+    reply.header('Cache-Control', 'no-cache');
     return out;
   });
 

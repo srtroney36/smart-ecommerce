@@ -18,7 +18,7 @@ export default async function Confirmed({ params }: { params: Promise<{ id: stri
     <div className="mx-auto max-w-2xl px-4 py-16">
       {!waiting && <PurchaseTracker id={o.id} value={o.total} />}
       <div className="text-center">
-        <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-emerald-50 text-2xl text-emerald-700">✓</div>
+        <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-brand text-2xl font-bold text-brand-fg shadow-sm">✓</div>
         <h1 className="mt-4 text-2xl font-semibold md:text-3xl">{waiting ? 'Waiting for your payment' : `Thank you, ${o.customer_name.split(' ')[0]}!`}</h1>
         <p className="mt-2 text-mute">{waiting ? 'We will confirm your order as soon as the payment comes through.' : `Your order #${o.display_id} is placed. We'll call you to confirm it shortly.`}</p>
       </div>

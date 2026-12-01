@@ -19,7 +19,7 @@ function Heading({ s, href }: { s: Section; href?: string }) {
   return (
     <div className="mb-8 flex items-center justify-between gap-4">
       <h2 className="text-2xl font-semibold text-ink">{title}</h2>
-      {(s.settings.cta_link || href) && <Link href={s.settings.cta_link || href!} className="flex items-center gap-1 text-sm font-medium text-brand underline-offset-4 hover:underline">
+      {(s.settings.cta_link || href) && <Link href={s.settings.cta_link || href!} className="flex items-center gap-1 text-sm font-medium text-brand-ink underline-offset-4 hover:underline">
         {s.settings.cta_label || 'View all'}<ArrowRight className="h-4 w-4" /></Link>}
     </div>
   );

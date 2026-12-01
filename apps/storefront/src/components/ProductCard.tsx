@@ -19,7 +19,7 @@ export function ProductCard({ p, card }: { p: Product; card?: Settings['storefro
         {p.thumbnail && <img src={p.thumbnail} alt={p.title} loading="lazy" className="h-full w-full object-cover object-center transition-transform duration-300 ease-out group-hover:scale-105" />}
         <div className="absolute left-2 top-2 flex flex-col gap-1">
           {onSale && <span className="rounded-md bg-red-500 px-2 py-0.5 text-[11px] font-semibold text-white">-{Math.round((1 - price / compare!) * 100)}%</span>}
-          {isNew && !soldOut && <span className="rounded-md bg-emerald-500 px-2 py-0.5 text-[11px] font-semibold text-white">New</span>}
+          {isNew && !soldOut && <span className="rounded-md bg-brand px-2 py-0.5 text-[11px] font-bold text-brand-fg">New</span>}
         </div>
         {fields.stock_badge && soldOut && <span className="absolute inset-x-0 bottom-0 bg-black/70 py-1.5 text-center text-xs font-semibold text-white">Out of stock</span>}
         {fields.stock_badge && !soldOut && p.is_made_to_order && <span className="absolute inset-x-0 bottom-0 bg-white/90 py-1.5 text-center text-xs font-semibold">Made to order</span>}

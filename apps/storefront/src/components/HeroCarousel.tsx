@@ -30,7 +30,7 @@ export function HeroCarousel({ slides, layout }: { slides: Slide[]; layout: stri
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
                 {s.heading && <h2 className="max-w-3xl text-3xl font-bold leading-tight text-white drop-shadow-lg md:text-6xl">{s.heading}</h2>}
                 {s.subheading && <p className="max-w-xl text-base text-white/90 drop-shadow md:text-xl">{s.subheading}</p>}
-                {s.cta_label && <Link href={s.cta_link || '/store'} className="mt-1 inline-flex items-center rounded-md bg-brand px-6 py-2.5 text-sm font-semibold text-white transition-opacity hover:opacity-90">{s.cta_label}</Link>}
+                {s.cta_label && <Link href={s.cta_link || '/store'} className="mt-1 inline-flex items-center rounded-full bg-brand px-6 py-2.5 text-sm font-semibold text-brand-fg shadow-md transition hover:brightness-95">{s.cta_label}</Link>}
               </div>
             </>}
           </div>
@@ -39,7 +39,7 @@ export function HeroCarousel({ slides, layout }: { slides: Slide[]; layout: stri
           <button onClick={() => go(-1)} className="absolute left-4 top-1/2 z-10 hidden -translate-y-1/2 rounded-full bg-black/30 p-2 text-white transition-colors hover:bg-black/50 sm:flex" aria-label="Previous slide"><ChevronLeft className="h-5 w-5" /></button>
           <button onClick={() => go(1)} className="absolute right-4 top-1/2 z-10 hidden -translate-y-1/2 rounded-full bg-black/30 p-2 text-white transition-colors hover:bg-black/50 sm:flex" aria-label="Next slide"><ChevronRight className="h-5 w-5" /></button>
           <div className="absolute bottom-4 left-1/2 z-10 flex -translate-x-1/2 gap-2">{slides.map((s, k) => (
-            <button key={s.id} onClick={() => setI(k)} className={`h-2 rounded-full transition-all ${k === i ? 'w-6 bg-white' : 'w-2 bg-white/60 hover:bg-white/80'}`} aria-label={`Slide ${k + 1}`} />))}</div>
+            <button key={s.id} onClick={() => setI(k)} className={`h-2 rounded-full transition-all ${k === i ? 'w-6 bg-brand' : 'w-2 bg-white/60 hover:bg-white/80'}`} aria-label={`Slide ${k + 1}`} />))}</div>
         </>}
       </div>
     </section>

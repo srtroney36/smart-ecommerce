@@ -2,26 +2,32 @@
 @tailwind components;
 @tailwind utilities;
 
-:root { --brand: 0 0 0; }
-body { @apply bg-white text-ink antialiased; }
+:root {
+  --brand: 121 214 1;
+  --brand-fg: 20 25 11;
+  --brand-ink: 65 122 0;
+  --secondary: 24 24 26;
+  --secondary-fg: 255 255 255;
+}
+body { @apply bg-canvas text-ink antialiased; }
 
-/* Buno's page width: near-full on a laptop, ~80% of very wide screens. */
+/* Page width: near-full on a laptop, ~80% of very wide screens. */
 .content-container { @apply mx-auto w-full max-w-content px-4 sm:px-6; }
 @media (min-width: 1680px) { .content-container { max-width: 80vw; } }
 
 .btn { @apply inline-flex items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold transition-all duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50; }
-.btn-primary { @apply btn bg-brand text-white hover:opacity-85; }
-.btn-dark { @apply btn bg-gray-900 text-white hover:bg-gray-800; }
-.btn-buy { @apply btn bg-buy text-gray-900 hover:bg-buy-dark; }
-.btn-whatsapp { @apply btn bg-green-500 text-white hover:bg-green-600; }
-.btn-call { @apply btn bg-blue-900 text-white hover:bg-blue-800; }
-.btn-outline { @apply btn border border-line bg-white text-ink hover:border-gray-900; }
-.input { @apply w-full rounded-lg border border-line bg-white px-3.5 py-2.5 text-sm outline-none transition focus:border-gray-900 focus:ring-2 focus:ring-gray-900/10; }
+.btn-primary { @apply btn bg-brand text-brand-fg shadow-sm hover:brightness-95; }
+.btn-dark { @apply btn bg-secondary text-secondary-fg hover:opacity-90; }
+.btn-buy { @apply btn bg-brand text-brand-fg shadow-sm hover:brightness-95; }
+.btn-whatsapp { @apply btn bg-[#25D366] text-[#14190b] hover:brightness-95; }
+.btn-call { @apply btn bg-secondary text-secondary-fg hover:opacity-90; }
+.btn-outline { @apply btn border border-line bg-white text-ink hover:border-secondary; }
+.input { @apply w-full rounded-lg border border-line bg-white px-3.5 py-2.5 text-sm outline-none transition focus:border-brand-ink focus:ring-2 focus:ring-brand/25; }
 
-/* Buno's soft card: hairline border, wide soft shadow, gentle lift on hover. */
-.card-soft { border-radius: 1.5rem; border: 1px solid rgba(0, 0, 0, 0.06); background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 18px 42px -22px rgba(0, 0, 0, 0.18); }
+/* Soft elevated card on warm alabaster canvas. */
+.card-soft { border-radius: 1.5rem; border: 1px solid rgba(20, 21, 19, 0.08); background: #fff; box-shadow: 0 1px 2px rgba(20, 21, 19, 0.04), 0 18px 42px -22px rgba(20, 21, 19, 0.14); }
 .card-hover { transition: transform 0.35s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.35s cubic-bezier(0.16, 1, 0.3, 1); }
-.card-hover:hover { transform: translateY(-4px); box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05), 0 30px 60px -26px rgba(0, 0, 0, 0.24); }
+.card-hover:hover { transform: translateY(-4px); box-shadow: 0 2px 4px rgba(20, 21, 19, 0.05), 0 30px 60px -26px rgba(20, 21, 19, 0.2); }
 
 .no-scrollbar::-webkit-scrollbar { display: none; }
 .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
@@ -40,5 +46,5 @@ body { @apply bg-white text-ink antialiased; }
 .prose-store p { @apply mb-3; }
 .prose-store ul { @apply mb-3 list-disc pl-5; }
 .prose-store ol { @apply mb-3 list-decimal pl-5; }
-.prose-store a { @apply underline; }
+.prose-store a { @apply text-brand-ink underline; }
 .prose-store img { @apply my-4 rounded-xl; }

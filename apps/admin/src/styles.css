@@ -2,6 +2,13 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --admin-primary: 121 214 1;
+  --admin-primary-fg: 20 25 11;
+  --admin-secondary: 21 21 23;
+  --admin-secondary-fg: 255 255 255;
+}
+
 @media print {
   .no-print { display: none !important; }
   body { background: white; }

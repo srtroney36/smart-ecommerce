@@ -48,8 +48,15 @@ export function Inbox() {
           <div className="flex flex-wrap gap-1">
             {VIEWS.map((v) => {
               const n = counts.data?.[v.value === 'all' ? 'open' : v.value];
-              return <button key={v.value} onClick={() => setView(v.value)} className={clsx('rounded-full px-2.5 py-1 text-xs', view === v.value ? 'bg-brand text-white' : 'bg-slate-100 text-ink-soft hover:bg-slate-200')}>
-                {v.label}{n ? ` ${n}` : ''}</button>;
+              const active = view === v.value;
+              return (
+                <button key={v.value} onClick={() => setView(v.value)}
+                  className={clsx('inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs transition',
+                    active ? 'bg-obsidian font-medium text-obsidian-fg' : 'bg-slate-100 text-ink-soft hover:bg-slate-200')}>
+                  {v.label}
+                  {!!n && <span className={clsx('rounded-full px-1.5 text-[10px] font-bold leading-4 tabular-nums', active ? 'bg-brand-lime text-brand-limeFg' : 'bg-white text-ink-soft')}>{n}</span>}
+                </button>
+              );
             })}
           </div>
           <Select value={channel} onChange={(e) => setChannel(e.target.value)} className="py-1.5 text-xs">
@@ -58,7 +65,7 @@ export function Inbox() {
         </div>
         <div className="flex-1 overflow-y-auto">
           {list.isLoading ? <Spinner /> : !list.data?.conversations.length ? <Empty title="No conversations here" /> : list.data.conversations.map((c) => (
-            <button key={c.id} onClick={() => nav(`/inbox/${c.id}`)} className={clsx('flex w-full gap-3 border-b border-line px-3 py-2.5 text-left hover:bg-slate-50', c.id === id && 'bg-brand-soft/60')}>
+            <button key={c.id} onClick={() => nav(`/inbox/${c.id}`)} className={clsx('flex w-full gap-3 border-b border-line px-3 py-2.5 text-left transition-colors', c.id === id ? 'bg-brand-soft ring-1 ring-inset ring-brand-lime/60' : 'hover:bg-slate-50')}>
               <Avatar c={c} />
               <span className="min-w-0 flex-1">
                 <span className="flex items-center justify-between gap-2"><span className={clsx('truncate text-sm', c.unread_count ? 'font-semibold' : 'font-medium')}>{c.name || c.phone || 'Customer'}</span>
@@ -170,7 +177,7 @@ function Bubble({ m }: { m: Msg }) {
     <div className={clsx('flex', mine ? 'justify-end' : 'justify-start')}>
       <div className={clsx('max-w-[78%] space-y-1')}>
         {(m.text || m.attachments.length) && (
-          <div className={clsx('whitespace-pre-wrap rounded-2xl px-3 py-2 text-sm shadow-sm', mine ? (m.author === 'ai' ? 'bg-brand-soft text-ink' : 'bg-brand text-white') : 'bg-white')}>
+          <div className={clsx('whitespace-pre-wrap rounded-2xl px-3 py-2 text-sm shadow-sm', mine ? (m.author === 'ai' ? 'border border-brand-border bg-brand-soft text-ink' : 'bg-obsidian text-white') : 'border border-line/70 bg-white')}>
             {m.attachments.map((a, i) => a.type === 'image' ? <a key={i} href={a.url} target="_blank" rel="noreferrer"><img src={a.url} alt="" className="mb-1 max-h-52 rounded-lg" /></a> : <div key={i}>[{a.type}]</div>)}
             {m.text}
           </div>
@@ -179,7 +186,7 @@ function Bubble({ m }: { m: Msg }) {
         {!!m.payload?.cards?.length && <div className="flex gap-2 overflow-x-auto">{m.payload.cards.map((c) => (
           <div key={c.handle} className="w-32 shrink-0 overflow-hidden rounded-lg border border-line bg-white text-xs">{c.image_url && <img src={c.image_url} alt="" className="h-20 w-full object-cover" />}<div className="p-1.5"><div className="truncate font-medium">{c.title}</div>{c.price !== null && <div>{taka(c.price)}</div>}</div></div>
         ))}</div>}
-        {!!m.payload?.chips?.length && <div className="flex flex-wrap justify-end gap-1">{m.payload.chips.map((c) => <span key={c} className="rounded-full border border-brand/40 px-2 py-0.5 text-xs text-brand">{c}</span>)}</div>}
+        {!!m.payload?.chips?.length && <div className="flex flex-wrap justify-end gap-1">{m.payload.chips.map((c) => <span key={c} className="rounded-full border border-brand-border bg-brand-soft px-2 py-0.5 text-xs font-medium text-brand-dark">{c}</span>)}</div>}
         <div className={clsx('text-[11px] text-ink-mute', mine && 'text-right')}>
           {who && <span className="font-medium">{who} · </span>}{dateTime(m.created_at)}
           {m.delivery === 'failed' && <span className="text-red-600"> · not delivered: {m.error}</span>}
@@ -197,14 +204,14 @@ function DraftCard({ d, onDone }: { d: Draft; onDone: () => void }) {
   const discard = useMutation({ mutationFn: () => post(`/admin/inbox/drafts/${d.id}/discard`), onSuccess: onDone });
   const why = { suggest: 'The AI suggests this reply', handoff: 'The AI handed this chat to you. Ready-to-send words:', price_check: 'Held for you: the reply mentions a price the AI did not verify', failed: 'The AI could not answer' }[d.reason] ?? 'Draft';
   return (
-    <div className="ml-auto max-w-[85%] rounded-xl border-2 border-dashed border-brand/40 bg-white p-3 text-sm">
-      <div className="mb-1 text-xs font-medium text-brand-dark">✦ {why}</div>
+    <div className="ml-auto max-w-[85%] rounded-xl border border-brand-lime/70 bg-[#FBFDF7] p-3 text-sm shadow-sm">
+      <div className="mb-1 text-xs font-semibold text-brand-dark">✦ {why}</div>
       {d.status === 'failed' ? <p className="text-red-700">{d.error}</p> : editing
         ? <Textarea value={text} onChange={(e) => setText(e.target.value)} rows={4} />
         : <div className="space-y-1 whitespace-pre-wrap">{d.reply.messages.map((m, i) => <p key={i}>{m}</p>)}</div>}
       {!!d.reply.cards?.length && <div className="mt-1 text-xs text-ink-mute">+ cards: {d.reply.cards.map((c) => c.title).join(', ')}</div>}
       {!!d.reply.chips?.length && <div className="mt-1 text-xs text-ink-mute">+ quick replies: {d.reply.chips.join(' · ')}</div>}
-      {d.reply.order && <div className="mt-1 rounded bg-emerald-50 p-1.5 text-xs text-emerald-800">Sending this also places the order the customer agreed to ({d.reply.order.items.length} item(s) to {d.reply.order.district}).</div>}
+      {d.reply.order && <div className="mt-1 rounded bg-brand-soft p-1.5 text-xs text-brand-dark">Sending this also places the order the customer agreed to ({d.reply.order.items.length} item(s) to {d.reply.order.district}).</div>}
       <div className="mt-2 flex gap-2">
         {d.status !== 'failed' && <Button size="sm" variant="primary" loading={send.isPending} onClick={() => send.mutate()}>{editing ? 'Send edited' : 'Send'}</Button>}
         {d.status !== 'failed' && <Button size="sm" onClick={() => setEditing(!editing)}>{editing ? 'Undo edit' : 'Edit'}</Button>}
@@ -232,7 +239,7 @@ function SidePanel({ t, onOrder, onPatch }: { t: Thread; onOrder: () => void; on
       <section className="space-y-1.5">
         <h4 className="text-xs font-semibold uppercase tracking-wide text-ink-mute">What the AI understood</h4>
         <div className="flex items-center gap-2"><ChatStage s={c.stage} />{c.substage && <span className="text-xs text-ink-mute">{label(c.substage)}</span>}</div>
-        <div className="flex items-center gap-2"><div className="h-1.5 flex-1 rounded bg-slate-100"><div className="h-1.5 rounded bg-brand" style={{ width: `${c.interest_score}%` }} /></div><span className="text-xs tabular-nums">{c.interest_score}</span></div>
+        <div className="flex items-center gap-2"><div className="h-1.5 flex-1 rounded bg-slate-100"><div className="h-1.5 rounded bg-brand-lime" style={{ width: `${c.interest_score}%` }} /></div><span className="text-xs tabular-nums">{c.interest_score}</span></div>
         {c.summary && <p>{c.summary}</p>}
         {c.preferences && <p className="text-ink-soft"><b>Wants:</b> {c.preferences}</p>}
         {c.objections && <p className="text-ink-soft"><b>Concerns:</b> {c.objections}</p>}
