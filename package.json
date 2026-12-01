@@ -1,0 +1,18 @@
+{
+  "name": "smart-ecommerce",
+  "private": true,
+  "description": "Smart Ecommerce: one system for a direct-to-consumer shop. Storefront, orders and delivery, stock and costing, accounting, and a unified inbox with an AI sales agent.",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "install:all": "npm install --prefix apps/server && npm install --prefix apps/admin && npm install --prefix apps/storefront",
+    "dev:server": "npm run dev --prefix apps/server",
+    "dev:admin": "npm run dev --prefix apps/admin",
+    "dev:storefront": "npm run dev --prefix apps/storefront",
+    "test": "npm test --prefix apps/server",
+    "typecheck": "npm run typecheck --prefix apps/server && npm run typecheck --prefix apps/admin && npm run typecheck --prefix apps/storefront",
+    "build": "npm run build --prefix apps/admin && npm run build --prefix apps/storefront",
+    "seed": "npm run seed --prefix apps/server"
+  }
+}

@@ -1,0 +1,19 @@
+# The API with the admin panel built in (one image, one origin for both).
+FROM node:24-bookworm-slim AS admin
+WORKDIR /build/admin
+COPY apps/admin/package.json apps/admin/package-lock.json ./
+RUN npm ci
+COPY apps/admin ./
+RUN npm run build
+
+FROM node:24-bookworm-slim
+ENV NODE_ENV=production ADMIN_DIST=/app/admin
+WORKDIR /app/server
+COPY apps/server/package.json apps/server/package-lock.json ./
+RUN npm ci --omit=dev
+COPY apps/server/src ./src
+COPY apps/server/migrations ./migrations
+COPY --from=admin /build/admin/dist /app/admin
+EXPOSE 9000
+USER node
+CMD ["node", "src/index.ts"]

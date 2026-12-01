@@ -1,0 +1,44 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { --brand: 0 0 0; }
+body { @apply bg-white text-ink antialiased; }
+
+/* Buno's page width: near-full on a laptop, ~80% of very wide screens. */
+.content-container { @apply mx-auto w-full max-w-content px-4 sm:px-6; }
+@media (min-width: 1680px) { .content-container { max-width: 80vw; } }
+
+.btn { @apply inline-flex items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold transition-all duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50; }
+.btn-primary { @apply btn bg-brand text-white hover:opacity-85; }
+.btn-dark { @apply btn bg-gray-900 text-white hover:bg-gray-800; }
+.btn-buy { @apply btn bg-buy text-gray-900 hover:bg-buy-dark; }
+.btn-whatsapp { @apply btn bg-green-500 text-white hover:bg-green-600; }
+.btn-call { @apply btn bg-blue-900 text-white hover:bg-blue-800; }
+.btn-outline { @apply btn border border-line bg-white text-ink hover:border-gray-900; }
+.input { @apply w-full rounded-lg border border-line bg-white px-3.5 py-2.5 text-sm outline-none transition focus:border-gray-900 focus:ring-2 focus:ring-gray-900/10; }
+
+/* Buno's soft card: hairline border, wide soft shadow, gentle lift on hover. */
+.card-soft { border-radius: 1.5rem; border: 1px solid rgba(0, 0, 0, 0.06); background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 18px 42px -22px rgba(0, 0, 0, 0.18); }
+.card-hover { transition: transform 0.35s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.35s cubic-bezier(0.16, 1, 0.3, 1); }
+.card-hover:hover { transform: translateY(-4px); box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05), 0 30px 60px -26px rgba(0, 0, 0, 0.24); }
+
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+/* Gentle fade-and-rise as sections scroll into view (off for reduced motion). */
+@keyframes fade-up { from { opacity: 0; transform: translateY(1.5rem); } to { opacity: 1; transform: none; } }
+.reveal { animation: fade-up 0.6s cubic-bezier(0.16, 1, 0.3, 1) both; animation-timeline: view(); animation-range: entry 0% entry 30%; }
+@media (prefers-reduced-motion: reduce) { .reveal { animation: none; } }
+
+/* Room for the mobile bottom bar. */
+@media (max-width: 767px) { body { padding-bottom: 3.5rem; } }
+
+.prose-store { @apply text-[15px] leading-7 text-gray-700; }
+.prose-store h2 { @apply mb-2 mt-6 text-xl font-semibold text-ink; }
+.prose-store h3 { @apply mb-1 mt-4 font-semibold text-ink; }
+.prose-store p { @apply mb-3; }
+.prose-store ul { @apply mb-3 list-disc pl-5; }
+.prose-store ol { @apply mb-3 list-decimal pl-5; }
+.prose-store a { @apply underline; }
+.prose-store img { @apply my-4 rounded-xl; }

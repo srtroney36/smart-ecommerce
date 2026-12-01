@@ -1,0 +1,36 @@
+{
+  "name": "@smart/server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Smart Ecommerce API: catalog, stock and costing, orders and delivery, accounting, the unified inbox and the AI sales agent.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "node --watch --env-file-if-exists=.env src/index.ts",
+    "start": "node --env-file-if-exists=.env src/index.ts",
+    "test": "node --test --test-concurrency=1 test/*.test.ts",
+    "typecheck": "tsc --noEmit -p .",
+    "migrate": "node --env-file-if-exists=.env src/cli/migrate.ts",
+    "seed": "node --env-file-if-exists=.env src/cli/seed.ts",
+    "create-owner": "node --env-file-if-exists=.env src/cli/create-owner.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.15.0",
+    "@aws-sdk/client-s3": "^3.1182.0",
+    "@fastify/cookie": "^11.0.2",
+    "@fastify/cors": "^11.0.1",
+    "@fastify/multipart": "^9.0.3",
+    "@fastify/static": "^8.1.1",
+    "fastify": "^5.3.2",
+    "pg": "^8.13.3",
+    "zod": "^3.24.3"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.3.0",
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.11.11",
+    "typescript": "^5.8.3"
+  }
+}

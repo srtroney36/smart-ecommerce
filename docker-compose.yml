@@ -1,0 +1,55 @@
+# Everything for one shop: Postgres, MinIO (photos), the API + admin, the storefront.
+#   docker compose up -d postgres minio          # just the services, for local development
+#   docker compose up -d --build                  # the whole shop
+# Put a reverse proxy with TLS (Caddy, Traefik, Coolify) in front of `server` (api / admin domain) and `storefront`.
+services:
+  postgres:
+    image: postgres:17
+    environment: { POSTGRES_USER: smart, POSTGRES_PASSWORD: smart, POSTGRES_DB: smart }
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: [pg_data:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U smart"], interval: 5s, retries: 20 }
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment: { MINIO_ROOT_USER: minioadmin, MINIO_ROOT_PASSWORD: minioadmin }
+    ports: ["127.0.0.1:9100:9000", "127.0.0.1:9101:9001"]
+    volumes: [minio_data:/data]
+
+  # Creates the bucket and makes it publicly readable (product photos are public).
+  minio-bucket:
+    image: minio/mc:latest
+    depends_on: [minio]
+    entrypoint: >
+      /bin/sh -c "sleep 3 && mc alias set local http://minio:9000 minioadmin minioadmin &&
+      mc mb local/store --ignore-existing && mc anonymous set download local/store"
+
+  server:
+    build: { context: ., dockerfile: Dockerfile.server }
+    env_file: apps/server/.env
+    environment:
+      DATABASE_URL: postgres://smart:smart@postgres:5432/smart
+      S3_BUCKET: store
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY_ID: minioadmin
+      S3_SECRET_ACCESS_KEY: minioadmin
+      S3_PUBLIC_URL: ${S3_PUBLIC_URL:-http://localhost:9100/store}
+    depends_on: { postgres: { condition: service_healthy }, minio: { condition: service_started } }
+    ports: ["127.0.0.1:9000:9000"]
+    restart: unless-stopped
+
+  storefront:
+    build:
+      context: .
+      dockerfile: Dockerfile.storefront
+      args:
+        NEXT_PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:9000}
+        NEXT_PUBLIC_SITE_URL: ${PUBLIC_SITE_URL:-http://localhost:8000}
+    depends_on: [server]
+    ports: ["127.0.0.1:8000:8000"]
+    restart: unless-stopped
+
+volumes:
+  pg_data:
+  minio_data:
