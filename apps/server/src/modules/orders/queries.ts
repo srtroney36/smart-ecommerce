@@ -7,7 +7,7 @@ import { shopDay, shopDayStart } from '../../lib/time.ts';
 import { deliveryRecord } from '../customers/service.ts';
 import { economicsFor } from './economics.ts';
 import { loadState } from './service.ts';
-import { allowedActions, allowedParcelActions, outstanding, refundable, STAGE_SQL, STAGES, WAITING_SINCE_SQL, type Stage } from './state.ts';
+import { ACTIVE_STAGES, allowedActions, allowedParcelActions, outstanding, refundable, STAGE_SQL, STAGES, STOCK_IN_SQL, UNALLOCATED_SQL, WAITING_SINCE_SQL, type Stage } from './state.ts';
 
 type Q = Pick<Tx, 'query'>;
 
@@ -47,26 +47,33 @@ export async function orderDetail(ctx: Ctx, db: Q, id: string) {
 export type ListFilter = {
   q?: string; status?: string[]; stage?: Stage; payment_status?: string[]; fulfillment_status?: string[]; source?: string[]; order_type?: string;
   from?: string; to?: string; customer_id?: string; flagged?: boolean; on_hold?: boolean; courier?: string;
+  // carry: also orders placed before `from` that are still in progress (so a month view doesn't hide open work).
+  carry?: boolean;
   sort: 'newest' | 'oldest' | 'waiting'; limit: number; offset: number;
 };
+export type CountFilter = Partial<Omit<ListFilter, 'stage' | 'sort' | 'limit' | 'offset'>>;
 
 // The card / row every list shows: who, what, how much, where it waits and since when, open flags, the parcel.
 const CARD = `o.id, o.display_id, o.status, o.payment_status, o.fulfillment_status, o.return_status, o.order_type, o.production_status, o.source,
   o.created_via, o.customer_id, o.customer_name, o.customer_phone, o.shipping_address, o.shipping_area, o.shipping_district, o.customer_note,
   o.payment_method, o.subtotal, o.shipping_total, o.discount_total, o.total, o.paid_total, o.refunded_total, o.on_hold, o.hold_reason,
-  o.placed_at, o.confirmed_at, o.completed_at, o.cancelled_at, o.conversation_id, o.created_at,
+  o.placed_at, o.confirmed_at, o.completed_at, o.cancelled_at, o.settled_at, o.conversation_id, o.created_at, o.customer_alt_phone, o.tracking_sent_at,
+  -- Who took it: the staff member's name (customers and the AI take theirs themselves; created_via says which).
+  (SELECT s.name FROM staff_users s WHERE s.id = o.created_by) AS created_by_name,
   GREATEST(0, o.total - (o.paid_total - o.refunded_total)) AS outstanding,
-  ${STAGE_SQL} AS stage, ${WAITING_SINCE_SQL} AS waiting_since,
+  ${STAGE_SQL} AS stage, ${WAITING_SINCE_SQL} AS waiting_since, ${UNALLOCATED_SQL} AS unallocated, ${STOCK_IN_SQL} AS stock_in,
   COALESCE((SELECT json_agg(json_build_object('id', i.id, 'title', i.title, 'variant_title', i.variant_title, 'sku', i.sku, 'thumbnail', i.thumbnail,
-    'quantity', i.quantity, 'unit_price', i.unit_price, 'remaining', i.quantity - i.fulfilled_quantity, 'variant_id', i.variant_id) ORDER BY i.position)
+    'quantity', i.quantity, 'unit_price', i.unit_price, 'remaining', i.quantity - i.fulfilled_quantity, 'variant_id', i.variant_id, 'allocated', i.allocated) ORDER BY i.position)
     FROM order_items i WHERE i.order_id = o.id), '[]') AS items,
   COALESCE((SELECT json_agg(json_build_object('id', f.id, 'status', f.status, 'courier', f.courier, 'consignment_id', f.consignment_id,
-    'tracking_code', f.tracking_code, 'tracking_url', f.tracking_url, 'courier_status', f.courier_status, 'issue', f.issue, 'cod_amount', f.cod_amount) ORDER BY f.created_at)
+    'tracking_code', f.tracking_code, 'tracking_url', f.tracking_url, 'courier_status', f.courier_status, 'issue', f.issue, 'cod_amount', f.cod_amount,
+    'courier_fee', f.courier_fee, 'fee_confirmed', f.fee_confirmed) ORDER BY f.created_at)
     FROM fulfillments f WHERE f.order_id = o.id AND f.status <> 'cancelled'), '[]') AS parcels,
   COALESCE((SELECT json_agg(json_build_object('id', fl.id, 'type', fl.type, 'note', fl.note, 'follow_up_on', fl.follow_up_on))
     FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'open'), '[]') AS open_flags`;
 
-export async function listOrders(db: Q, f: ListFilter) {
+// The WHERE every order list and count shares: search, filters and the period (by when the order was placed).
+function orderWhere(f: CountFilter & { stage?: Stage }, opts: { period?: 'in' | 'before' } = {}) {
   const where = ['o.deleted_at IS NULL'];
   const vals: unknown[] = [];
   const p = (v: unknown) => { vals.push(v); return `$${vals.length}`; };
@@ -83,40 +90,63 @@ export async function listOrders(db: Q, f: ListFilter) {
   if (f.source?.length) where.push(`o.source = ANY(${p(f.source)})`);
   if (f.order_type) where.push(`o.order_type = ${p(f.order_type)}`);
   if (f.customer_id) where.push(`o.customer_id = ${p(f.customer_id)}`);
-  if (f.from) where.push(`o.placed_at >= ${p(shopDayStart(f.from))}`);
-  if (f.to) where.push(`o.placed_at < ${p(new Date(shopDayStart(f.to).getTime() + 86400_000))}`);
   if (f.flagged) where.push(`EXISTS (SELECT 1 FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'open')`);
   if (f.on_hold !== undefined) where.push(f.on_hold ? 'o.on_hold' : 'NOT o.on_hold');
   if (f.courier) where.push(`EXISTS (SELECT 1 FROM fulfillments fc WHERE fc.order_id = o.id AND fc.courier = ${p(f.courier)} AND fc.status <> 'cancelled')`);
-  if (f.stage) {
-    where.push(`(${STAGE_SQL}) = ${p(f.stage)}`);
-    if (f.stage === 'done') where.push(`COALESCE(o.completed_at, o.cancelled_at) >= ${p(shopDayStart(shopDay()))}`);
+  if (f.stage) where.push(`(${STAGE_SQL}) = ${p(f.stage)}`);
+  const from = f.from ? shopDayStart(f.from) : null;
+  const to = f.to ? new Date(shopDayStart(f.to).getTime() + 86400_000) : null;
+  const active = () => `(${STAGE_SQL}) = ANY(${p(ACTIVE_STAGES)})`;
+  if (opts.period === 'before') {
+    // Only orders from before the period that are still in progress.
+    if (!from) where.push('false');
+    else where.push(`o.placed_at < ${p(from)}`, active());
+  } else {
+    const inPeriod = [from && `o.placed_at >= ${p(from)}`, to && `o.placed_at < ${p(to)}`].filter(Boolean).join(' AND ');
+    if (inPeriod) where.push(f.carry && from ? `((${inPeriod}) OR (o.placed_at < ${p(from)} AND ${active()}))` : inPeriod);
   }
-  const w = `WHERE ${where.join(' AND ')}`;
+  return { w: `WHERE ${where.join(' AND ')}`, vals };
+}
+
+export async function listOrders(db: Q, f: ListFilter) {
+  const { w, vals } = orderWhere(f);
   const order = f.sort === 'oldest' ? 'o.placed_at ASC' : f.sort === 'waiting' ? 'waiting_since ASC NULLS LAST' : 'o.placed_at DESC NULLS LAST, o.created_at DESC';
   const count = (await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM orders o ${w}`, vals)).rows[0].n;
   const rows = (await db.query(`SELECT * FROM (SELECT ${CARD} FROM orders o ${w}) o ORDER BY ${order} LIMIT ${f.limit} OFFSET ${f.offset}`, vals)).rows;
   return { orders: rows, count };
 }
 
-// Every stage's count, and how long its oldest order has waited.
-export async function stageCounts(db: Q, now = new Date()) {
+// Each stage's count and how long its oldest order has waited, for the same search, filters and period as the
+// list; plus the period's total, the settled orders' money, and open orders from before the period.
+export async function stageCounts(db: Q, f: CountFilter = {}, now = new Date()) {
+  const { w, vals } = orderWhere(f);
   const rows = (await db.query<{ stage: Stage; n: number; oldest: Date | null; held: number }>(
     `SELECT stage, count(*)::int AS n, min(waiting_since) AS oldest, count(*) FILTER (WHERE on_hold)::int AS held FROM (
-       SELECT ${STAGE_SQL} AS stage, ${WAITING_SINCE_SQL} AS waiting_since, o.on_hold, o.completed_at, o.cancelled_at FROM orders o
-       WHERE o.deleted_at IS NULL AND o.status IN ('pending', 'confirmed')
-          OR (o.deleted_at IS NULL AND o.status IN ('completed', 'cancelled') AND COALESCE(o.completed_at, o.cancelled_at) >= $1)
-     ) x GROUP BY stage`, [shopDayStart(shopDay(now))])).rows;
-  const flags = (await db.query<{ open: number; due: number; drafts: number }>(
+       SELECT ${STAGE_SQL} AS stage, ${WAITING_SINCE_SQL} AS waiting_since, o.on_hold FROM orders o ${w}
+     ) x GROUP BY stage`, vals)).rows;
+  // Settled: what came in (net of refunds) and what the couriers charged.
+  const settled = (await db.query<{ revenue: number; courier_charges: number }>(
+    `SELECT COALESCE(sum(o.paid_total - o.refunded_total), 0)::float AS revenue,
+       COALESCE(sum((SELECT COALESCE(sum(f.courier_fee), 0) FROM fulfillments f WHERE f.order_id = o.id AND f.status <> 'cancelled')), 0)::float AS courier_charges
+     FROM orders o ${w} AND (${STAGE_SQL}) = 'settled'`, vals)).rows[0];
+  const before = orderWhere(f, { period: 'before' });
+  const earlierOpen = f.from && !f.carry ? (await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM orders o ${before.w}`, before.vals)).rows[0].n : 0;
+  const flags = (await db.query<{ open: number; due: number; drafts: number; unallocated: number; unallocated_stock_in: number }>(
     `SELECT (SELECT count(DISTINCT fl.order_id)::int FROM order_flags fl JOIN orders o ON o.id = fl.order_id WHERE fl.status = 'open' AND o.deleted_at IS NULL) AS open,
        (SELECT count(*)::int FROM order_flags fl JOIN orders o ON o.id = fl.order_id WHERE fl.status = 'open' AND fl.follow_up_on <= $1::date AND o.deleted_at IS NULL) AS due,
-       (SELECT count(*)::int FROM orders o WHERE o.status = 'draft' AND o.deleted_at IS NULL AND o.created_via = 'ai') AS drafts`, [shopDay(now)])).rows[0];
+       (SELECT count(*)::int FROM orders o WHERE o.status = 'draft' AND o.deleted_at IS NULL AND o.created_via = 'ai') AS drafts,
+       (SELECT count(*)::int FROM orders o WHERE o.status IN ('pending', 'confirmed') AND o.deleted_at IS NULL AND ${UNALLOCATED_SQL} > 0) AS unallocated,
+       (SELECT count(*)::int FROM orders o WHERE o.status IN ('pending', 'confirmed') AND o.deleted_at IS NULL AND ${UNALLOCATED_SQL} > 0 AND ${STOCK_IN_SQL}) AS unallocated_stock_in`, [shopDay(now)])).rows[0];
   return {
     stages: Object.fromEntries(STAGES.map((s) => {
       const r = rows.find((x) => x.stage === s);
       return [s, { count: r?.n ?? 0, on_hold: r?.held ?? 0, oldest_waiting_minutes: r?.oldest ? Math.max(0, Math.floor((now.getTime() - new Date(r.oldest).getTime()) / 60_000)) : null }];
     })),
+    total: rows.reduce((n, r) => n + r.n, 0),
+    settled: { orders: rows.find((x) => x.stage === 'settled')?.n ?? 0, revenue: settled.revenue, courier_charges: settled.courier_charges },
+    earlier_open: earlierOpen,
     flags_open: flags.open, follow_ups_due: flags.due, ai_drafts: flags.drafts,
+    unallocated: flags.unallocated, unallocated_stock_in: flags.unallocated_stock_in,
   };
 }
 

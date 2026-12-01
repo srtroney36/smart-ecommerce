@@ -5,7 +5,7 @@ import type { Ctx } from '../../context.ts';
 import { badRequest, notFound } from '../../lib/errors.ts';
 import { normalizePhone } from '../../lib/phone.ts';
 import { actorOf, parse, qInt, requireStaff } from '../../http.ts';
-import { deliveryRecord, findOrCreateCustomer } from './service.ts';
+import { deliveryRecord, findOrCreateCustomer, saveAddress, setDefaultAddress } from './service.ts';
 
 const List = z.object({
   q: z.string().max(100).optional(), tag: z.string().max(50).optional(), blocked: z.enum(['true', 'false']).optional(),
@@ -43,7 +43,7 @@ export function registerCustomerRoutes(app: FastifyInstance, ctx: Ctx) {
   app.get('/admin/customers/:id', { preHandler: requireStaff('customers:read') }, async (req) => {
     const { id } = req.params as { id: string };
     const c = (await db.query<{ phone: string | null }>(`SELECT c.*, ${STATS},
-      COALESCE((SELECT json_agg(a ORDER BY a.is_default DESC) FROM customer_addresses a WHERE a.customer_id = c.id), '[]') AS addresses
+      COALESCE((SELECT json_agg(a ORDER BY a.is_default DESC, a.is_default_billing DESC, a.created_at) FROM customer_addresses a WHERE a.customer_id = c.id), '[]') AS addresses
       FROM customers c WHERE c.id = $1`, [id])).rows[0];
     if (!c) throw notFound('No such customer');
     delete (c as Record<string, unknown>).password_hash;
@@ -51,7 +51,11 @@ export function registerCustomerRoutes(app: FastifyInstance, ctx: Ctx) {
       FROM orders WHERE customer_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 100`, [id]);
     const conversations = await db.query(`SELECT id, channel, name, stage, last_message_at, last_message_preview, needs_human, ai_paused
       FROM conversations WHERE customer_id = $1 ORDER BY last_message_at DESC NULLS LAST`, [id]);
-    return { customer: c, orders: orders.rows, conversations: conversations.rows, delivery_record: await deliveryRecord(db, c.phone) };
+    // The newest order's addresses, offered to save when the address book is empty (customers from before it existed).
+    const latest = (await db.query(`SELECT customer_name AS name, customer_phone AS phone, shipping_address AS address, shipping_area AS area, shipping_district AS district,
+        billing_same_as_shipping, billing_name, billing_phone, billing_address, billing_area, billing_district
+      FROM orders WHERE customer_id = $1 AND deleted_at IS NULL AND status <> 'draft' ORDER BY placed_at DESC NULLS LAST LIMIT 1`, [id])).rows[0] ?? null;
+    return { customer: c, orders: orders.rows, conversations: conversations.rows, delivery_record: await deliveryRecord(db, c.phone), latest_address: latest };
   });
 
   app.post('/admin/customers', { preHandler: requireStaff('customers:write') }, async (req) => {
@@ -59,6 +63,29 @@ export function registerCustomerRoutes(app: FastifyInstance, ctx: Ctx) {
     if (!normalizePhone(b.phone)) throw badRequest('invalid_phone', 'Enter a valid Bangladeshi mobile number');
     const id = await db.tx((tx) => findOrCreateCustomer(tx, b));
     return { id };
+  });
+
+  // ---- the customer's saved addresses (delivery and billing defaults) ----
+  const AddressBody = z.object({
+    label: z.string().trim().max(40).nullable().optional(), name: z.string().trim().min(1).max(100), phone: z.string().max(30).nullable().optional(),
+    address: z.string().trim().min(3).max(500), area: z.string().trim().max(100).nullable().optional(), district: z.string().trim().min(2).max(60),
+    postal_code: z.string().trim().max(20).nullable().optional(), is_default: z.boolean().optional(), is_default_billing: z.boolean().optional(),
+  });
+  const W = { preHandler: requireStaff('customers:write') };
+  const ids = (req: { params: unknown }) => req.params as { id: string; aid: string };
+  app.post('/admin/customers/:id/addresses', W, async (req) => ({ id: await db.tx((tx) => saveAddress(tx, ids(req).id, parse(AddressBody, req.body))) }));
+  app.post('/admin/customers/:id/addresses/:aid', W, async (req) => {
+    await db.tx((tx) => saveAddress(tx, ids(req).id, parse(AddressBody, req.body), ids(req).aid));
+    return { ok: true };
+  });
+  app.post('/admin/customers/:id/addresses/:aid/default', W, async (req) => {
+    const b = parse(z.object({ for: z.enum(['shipping', 'billing']) }), req.body);
+    await db.tx((tx) => setDefaultAddress(tx, ids(req).id, ids(req).aid, b.for));
+    return { ok: true };
+  });
+  app.delete('/admin/customers/:id/addresses/:aid', W, async (req) => {
+    await db.query('DELETE FROM customer_addresses WHERE id = $1 AND customer_id = $2', [ids(req).aid, ids(req).id]);
+    return { ok: true };
   });
 
   app.post('/admin/customers/:id', { preHandler: requireStaff('customers:write') }, async (req) => {

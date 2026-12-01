@@ -7,6 +7,8 @@ import { Badge, Button, Card, Empty, ErrorNote, Field, Input, PageHeader, Select
 import { api, post } from '../lib/api.ts';
 import { useCan } from '../lib/auth.tsx';
 import { ago, day, taka } from '../lib/format.ts';
+import { useCrumb } from '../components/TopBar.tsx';
+import { CustomerAddresses, type Address, type LatestAddress } from './CustomerAddresses.tsx';
 
 type Row = { id: string; name: string; phone: string | null; email: string | null; has_account: boolean; tags: string[]; is_blocked: boolean; order_count: number; total_spent: number; last_order_at: string | null; conversation_count: number };
 
@@ -40,11 +42,12 @@ export function CustomerDetail() {
   const { id = '' } = useParams();
   const qc = useQueryClient();
   const can = useCan();
-  const q = useQuery({ queryKey: ['customer', id], queryFn: () => api<{ customer: Row & { notes: string; blocked_reason: string | null; created_at: string; addresses: { id: string; address: string; district: string }[] };
+  const q = useQuery({ queryKey: ['customer', id], queryFn: () => api<{ customer: Row & { notes: string; blocked_reason: string | null; created_at: string; addresses: Address[] };
     orders: { id: string; display_id: number; status: string; total: number; placed_at: string; source: string }[];
     conversations: { id: string; channel: string; stage: string; last_message_at: string; last_message_preview: string }[];
-    delivery_record: { orders: number; delivered: number; returned: number; cancelled: number; success_rate: number | null } | null }>(`/admin/customers/${id}`) });
+    delivery_record: { orders: number; delivered: number; returned: number; cancelled: number; success_rate: number | null } | null; latest_address: LatestAddress }>(`/admin/customers/${id}`) });
   const [f, setF] = useState<{ name: string; email: string; notes: string; tags: string; is_blocked: boolean; blocked_reason: string } | null>(null);
+  useCrumb(q.data ? q.data.customer.name || q.data.customer.phone || null : null);
   useEffect(() => { if (q.data && !f) { const c = q.data.customer; setF({ name: c.name, email: c.email ?? '', notes: c.notes, tags: c.tags.join(', '), is_blocked: c.is_blocked, blocked_reason: c.blocked_reason ?? '' }); } }, [q.data]);
   const save = useMutation({ mutationFn: () => post(`/admin/customers/${id}`, { name: f!.name, email: f!.email || null, notes: f!.notes, tags: f!.tags.split(',').map((t) => t.trim()).filter(Boolean),
     is_blocked: f!.is_blocked, blocked_reason: f!.blocked_reason || null }), onSuccess: () => qc.invalidateQueries({ queryKey: ['customer', id] }) });
@@ -52,7 +55,7 @@ export function CustomerDetail() {
   const { customer: c, orders, conversations, delivery_record: dr } = q.data;
   return (
     <>
-      <PageHeader title={c.name || c.phone || 'Customer'} subtitle={`${c.phone ?? ''} · customer since ${day(c.created_at)}`} back={<Link to="/customers" className="text-sm text-brand">‹ Customers</Link>} />
+      <PageHeader title={c.name || c.phone || 'Customer'} subtitle={`${c.phone ?? ''} · customer since ${day(c.created_at)}`} />
       <div className="grid gap-4 lg:grid-cols-[1fr_340px]">
         <div className="space-y-4">
           <div className="grid gap-3 sm:grid-cols-3">
@@ -67,6 +70,7 @@ export function CustomerDetail() {
             {conversations.map((v) => <Link key={v.id} to={`/inbox/${v.id}`} className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm hover:bg-slate-50">
               <span className="flex items-center gap-2"><Channel c={v.channel} /><ChatStage s={v.stage} /><span className="truncate text-ink-mute">{v.last_message_preview}</span></span><span className="text-xs text-ink-mute">{ago(v.last_message_at)}</span></Link>)}</div>}</Card>
         </div>
+        <div className="space-y-4">
         <Card title="Details">
           <div className="space-y-3">
             <Field label="Name"><Input value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
@@ -75,11 +79,12 @@ export function CustomerDetail() {
             <Field label="Notes"><Textarea value={f.notes} onChange={(e) => setF({ ...f, notes: e.target.value })} /></Field>
             <Toggle checked={f.is_blocked} onChange={(v) => setF({ ...f, is_blocked: v })} label="Block website orders" hint="For fake orders or repeated refusals" />
             {f.is_blocked && <Field label="Why"><Input value={f.blocked_reason} onChange={(e) => setF({ ...f, blocked_reason: e.target.value })} /></Field>}
-            {c.addresses.map((a) => <div key={a.id} className="rounded-md bg-slate-50 p-2 text-xs">{a.address}, {a.district}</div>)}
             <Button variant="primary" disabled={!can('customers:write')} loading={save.isPending} onClick={() => save.mutate()}>Save</Button>
             <ErrorNote error={save.error} />
           </div>
         </Card>
+        <CustomerAddresses customerId={id} name={c.name} phone={c.phone} addresses={c.addresses} latest={q.data.latest_address} canWrite={can('customers:write')} />
+        </div>
       </div>
     </>
   );

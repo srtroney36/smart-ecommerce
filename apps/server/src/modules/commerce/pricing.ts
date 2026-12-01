@@ -23,10 +23,10 @@ export function canonicalDistrict(input: string | null | undefined): string | nu
   return DISTRICTS.find((d) => d.toLowerCase() === s) ?? ALIASES[s.replace(/'/g, '')] ?? null;
 }
 
-export type Zone = { id: string; name: string; districts: string[]; base_fee: number; per_extra_item_fee: number; free_over: number | null; eta: string | null };
+export type Zone = { id: string; name: string; districts: string[]; base_fee: number; per_extra_item_fee: number; free_over: number | null; eta: string | null; button_label?: string };
 
 export async function zones(tx: Q): Promise<Zone[]> {
-  return (await tx.query<Zone>('SELECT id, name, districts, base_fee, per_extra_item_fee, free_over, eta FROM shipping_zones WHERE is_active ORDER BY position')).rows;
+  return (await tx.query<Zone>('SELECT id, name, districts, base_fee, per_extra_item_fee, free_over, eta, button_label FROM shipping_zones WHERE is_active ORDER BY position')).rows;
 }
 
 // The zone a district falls in: the first zone listing it, else the first catch-all zone (no districts).

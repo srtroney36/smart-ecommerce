@@ -24,7 +24,7 @@ export function Taxonomy() {
   const remove = useMutation({ mutationFn: (id: string) => del(`/admin/${kind}/${id}`), onSuccess: () => qc.invalidateQueries({ queryKey: ['taxonomy'] }) });
   return (
     <>
-      <PageHeader title="Categories, collections & brands" back={<Link to="/products" className="text-sm text-brand">‹ Products</Link>} actions={<Button variant="primary" onClick={() => setEdit({ position: 0 })}>+ Add</Button>} />
+      <PageHeader title="Categories, collections & brands" actions={<Button variant="primary" onClick={() => setEdit({ position: 0 })}>+ Add</Button>} />
       <Tabs value={kind} onChange={setKind} tabs={[{ value: 'categories', label: 'Categories' }, { value: 'collections', label: 'Collections' }, { value: 'brands', label: 'Brands' }]} />
       <Card padded={false} className="mt-3">
         <Table head={['', 'Name', 'URL', 'Products', '']}>

@@ -59,14 +59,14 @@ export async function testApp(env: Record<string, string> = {}): Promise<TestApp
   };
 }
 
-export async function seedProduct(t: TestApp, o: { title?: string; price?: number; cost?: number; stock?: number; made_to_order?: boolean; variants?: { title: string; price: number; stock: number }[] } = {}) {
+export async function seedProduct(t: TestApp, o: { title?: string; price?: number; cost?: number; stock?: number; made_to_order?: boolean; allow_backorder?: boolean; variants?: { title: string; price: number; stock: number }[] } = {}) {
   const title = o.title ?? 'Clay Vase';
   const res = await t.admin('POST', '/admin/products', {
     title, status: 'published', is_made_to_order: o.made_to_order ?? false,
     options: o.variants ? [{ title: 'Size', values: o.variants.map((v) => v.title) }] : [],
     variants: o.variants
       ? o.variants.map((v) => ({ title: v.title, options: { Size: v.title }, price: v.price, cost_price: o.cost ?? 100, initial_stock: v.stock }))
-      : [{ title: 'Default', price: o.price ?? 1000, cost_price: o.cost ?? 400, initial_stock: o.stock ?? 10, manage_inventory: !o.made_to_order }],
+      : [{ title: 'Default', price: o.price ?? 1000, cost_price: o.cost ?? 400, initial_stock: o.stock ?? 10, manage_inventory: !o.made_to_order, allow_backorder: o.allow_backorder ?? false }],
   });
   if (res.statusCode !== 200) throw new Error(`seed product failed: ${res.body}`);
   return res.json().product as { id: string; handle: string; variants: { id: string; title: string; price: number }[] };

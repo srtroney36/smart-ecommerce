@@ -14,8 +14,8 @@ export const PAYMENT_STATUSES = ['not_paid', 'awaiting', 'partially_paid', 'paid
 export const FULFILLMENT_STATUSES = ['not_fulfilled', 'partially_fulfilled', 'fulfilled', 'partially_shipped', 'shipped',
   'partially_delivered', 'delivered', 'returned', 'cancelled'] as const;
 export const PARCEL_STATUSES = ['packed', 'shipped', 'delivered', 'returning', 'returned', 'cancelled'] as const;
-export const ORDER_TYPES = ['ready_stock', 'pre_order', 'custom'] as const;
-export const SOURCES = ['website', 'webchat', 'messenger', 'instagram', 'whatsapp', 'facebook', 'phone', 'walk_in', 'other'] as const;
+export const ORDER_TYPES = ['ready_stock', 'pre_order', 'custom', 'mixed'] as const;
+export const SOURCES = ['website', 'webchat', 'messenger', 'instagram', 'whatsapp', 'facebook', 'tiktok', 'phone', 'walk_in', 'other'] as const;
 export const PAYMENT_METHODS = ['cod', 'sslcommerz', 'bkash', 'bank', 'cash', 'other'] as const;
 export const TRANSACTION_METHODS = ['cod', 'sslcommerz', 'bkash', 'nagad', 'bank', 'cash', 'card', 'other'] as const;
 
@@ -156,7 +156,10 @@ export type Refusal = { code: string; message: string };
 const no = (code: string, message: string): Refusal => ({ code, message });
 const bad = (action: string, status: string) => no('invalid_transition', `Can't ${action.replace(/_/g, ' ')} an order that is ${status}`);
 const open = (s: OrderStatus) => s === 'pending' || s === 'confirmed';
-export const isProductionType = (t: OrderType) => t === 'pre_order' || t === 'custom';
+// Made for the order (all of it, or the custom pieces of a mixed order): goes through production before packing.
+export const isProductionType = (t: OrderType) => t === 'pre_order' || t === 'custom' || t === 'mixed';
+// Takes units off the shelf: ready stock, and the ready-stock items of a mixed order (lines with a product variant).
+export const holdsStock = (t: OrderType) => t === 'ready_stock' || t === 'mixed';
 
 export function guard(o: OrderState, action: OrderAction): Refusal | null {
   const anyParcel = o.parcels.some((p) => p.status !== 'cancelled');
@@ -181,11 +184,11 @@ export function guard(o: OrderState, action: OrderAction): Refusal | null {
       return o.on_hold ? null : no('not_on_hold', 'The order is not on hold');
     case 'start_production':
       if (o.status !== 'confirmed') return bad(action, o.status);
-      if (!isProductionType(o.order_type)) return no('not_production', 'Only pre-orders and custom orders are produced');
+      if (!isProductionType(o.order_type)) return no('not_production', 'Only pre-orders, custom and mixed orders are produced');
       return o.production_status === null ? null : no('already_started', 'Production has already started');
     case 'production_ready':
       if (o.status !== 'confirmed') return bad(action, o.status);
-      if (!isProductionType(o.order_type)) return no('not_production', 'Only pre-orders and custom orders are produced');
+      if (!isProductionType(o.order_type)) return no('not_production', 'Only pre-orders, custom and mixed orders are produced');
       return o.production_status === 'ready' ? no('already_ready', 'Already marked ready') : null;
     case 'edit_items':
       if (o.status !== 'draft' && o.status !== 'pending') return no('items_locked', 'Items can be changed only before the order is confirmed');
@@ -227,27 +230,44 @@ export const allowedParcelActions = (o: OrderState, p: ParcelRow) => PARCEL_ACTI
 // ---------- the processing pipeline ----------
 
 // Where an order waits, for the processing queue. One stage per order (the most urgent thing to do next).
-export const STAGES = ['to_confirm', 'in_production', 'to_pack', 'to_ship', 'in_transit', 'returning', 'to_collect', 'done'] as const;
+export const STAGES = ['flagged', 'to_confirm', 'in_production', 'to_pack', 'to_ship', 'courier_booked', 'in_transit', 'delivered', 'returning', 'settled', 'closed'] as const;
 export type Stage = (typeof STAGES)[number];
+// Stages where an order still needs something from us (closed: cancelled before shipping, or completed by hand).
+export const ACTIVE_STAGES: Stage[] = ['flagged', 'to_confirm', 'in_production', 'to_pack', 'to_ship', 'courier_booked', 'in_transit', 'delivered', 'returning'];
+
+// Unallocated lines (taken without stock behind them), and whether the shelf can now cover all of them.
+export const UNALLOCATED_SQL = `(SELECT count(*)::int FROM order_items i WHERE i.order_id = o.id AND NOT i.allocated)`;
+export const STOCK_IN_SQL = `NOT EXISTS (SELECT 1 FROM order_items i JOIN variants v ON v.id = i.variant_id
+  WHERE i.order_id = o.id AND NOT i.allocated AND v.manage_inventory AND v.stock_on_hand - v.stock_reserved < i.quantity)`;
 
 // The same rule as SQL over the orders table (alias o), so lists filter and count in the database.
+//   to_confirm (incl. unallocated) → (in_production) → to_pack → (to_ship: packed, no courier) → courier_booked
+//   → in_transit → delivered → settled (the courier's actual charge entered)
+//   returning: a parcel coming back, then (cancelled) waiting for its charge to be settled
+const PARCEL = (status: string, extra = '') => `EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status = '${status}'${extra})`;
 export const STAGE_SQL = `CASE
+  WHEN o.status <> 'draft' AND ${PARCEL('returning')} THEN 'returning'
+  WHEN o.status IN ('pending', 'confirmed') AND EXISTS (SELECT 1 FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'open') THEN 'flagged'
   WHEN o.status = 'pending' THEN 'to_confirm'
-  WHEN o.status IN ('pending', 'confirmed') AND EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'returning') THEN 'returning'
+  WHEN o.settled_at IS NOT NULL THEN 'settled'
   WHEN o.status = 'confirmed' AND o.order_type <> 'ready_stock' AND COALESCE(o.production_status, '') <> 'ready'
     AND NOT EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status IN ('packed', 'shipped', 'delivered')) THEN 'in_production'
   WHEN o.status = 'confirmed' AND EXISTS (SELECT 1 FROM order_items i WHERE i.order_id = o.id AND i.fulfilled_quantity < i.quantity) THEN 'to_pack'
-  WHEN o.status = 'confirmed' AND EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'packed') THEN 'to_ship'
-  WHEN o.status = 'confirmed' AND EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'shipped') THEN 'in_transit'
-  WHEN o.status = 'confirmed' AND o.fulfillment_status = 'delivered' AND o.total - (o.paid_total - o.refunded_total) > 0 THEN 'to_collect'
-  WHEN o.status IN ('completed', 'cancelled') THEN 'done'
-  ELSE 'done' END`;
+  WHEN o.status = 'confirmed' AND ${PARCEL('packed', ' AND f.consignment_id IS NULL')} THEN 'to_ship'
+  WHEN o.status = 'confirmed' AND ${PARCEL('packed')} THEN 'courier_booked'
+  WHEN o.status = 'confirmed' AND ${PARCEL('shipped')} THEN 'in_transit'
+  WHEN o.status IN ('confirmed', 'completed') AND ${PARCEL('delivered')} THEN 'delivered'
+  WHEN o.status = 'cancelled' AND ${PARCEL('returned')} THEN 'returning'
+  ELSE 'closed' END`;
 
 // Since when the order has waited in its stage (for "oldest waiting" and the cards' age).
 export const WAITING_SINCE_SQL = `CASE
+  WHEN o.status IN ('pending', 'confirmed') AND EXISTS (SELECT 1 FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'open')
+    AND NOT EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'returning')
+    THEN (SELECT min(fl.created_at) FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'open')
   WHEN o.status = 'pending' THEN o.placed_at
   WHEN EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'returning') THEN (SELECT min(f.returning_at) FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'returning')
-  WHEN EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'packed') THEN (SELECT min(f.packed_at) FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'packed')
+  WHEN EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'packed') THEN (SELECT min(COALESCE(f.booked_at, f.packed_at)) FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'packed')
   WHEN EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'shipped') THEN (SELECT min(f.shipped_at) FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'shipped')
   WHEN o.status = 'confirmed' THEN o.confirmed_at
   ELSE COALESCE(o.completed_at, o.cancelled_at, o.updated_at) END`;

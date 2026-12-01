@@ -354,20 +354,22 @@ function ThemeEditor() {
 
 function Zones() {
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ['zones'], queryFn: () => api<{ zones: { id: string; name: string; districts: string[]; base_fee: number; per_extra_item_fee: number; free_over: number | null; eta: string | null; position: number; is_active: boolean }[]; districts: string[] }>('/admin/shipping/zones') });
+  const q = useQuery({ queryKey: ['zones'], queryFn: () => api<{ zones: { id: string; name: string; districts: string[]; base_fee: number; per_extra_item_fee: number; free_over: number | null; eta: string | null; position: number; is_active: boolean; button_label: string }[]; districts: string[] }>('/admin/shipping/zones') });
   const [edit, setEdit] = useState<any>(null);
   const save = useMutation({ mutationFn: () => post(edit.id ? `/admin/shipping/zones/${edit.id}` : '/admin/shipping/zones', { ...edit, base_fee: Number(edit.base_fee), per_extra_item_fee: Number(edit.per_extra_item_fee), free_over: edit.free_over ? Number(edit.free_over) : null }),
     onSuccess: () => { setEdit(null); qc.invalidateQueries({ queryKey: ['zones'] }); } });
   const remove = useMutation({ mutationFn: (id: string) => del(`/admin/shipping/zones/${id}`), onSuccess: () => qc.invalidateQueries({ queryKey: ['zones'] }) });
   return (
-    <Card title="Delivery charges" padded={false} actions={<Button size="sm" onClick={() => setEdit({ name: '', districts: [], base_fee: 0, per_extra_item_fee: 0, free_over: '', eta: '', position: (q.data?.zones.length ?? 0), is_active: true })}>+ Zone</Button>}>
+    <Card title="Delivery charges" padded={false} actions={<Button size="sm" onClick={() => setEdit({ name: '', button_label: '', districts: [], base_fee: 0, per_extra_item_fee: 0, free_over: '', eta: '', position: (q.data?.zones.length ?? 0), is_active: true })}>+ Zone</Button>}>
       <Table head={['Zone', 'Districts', 'First item', 'Each extra', 'Free over', '']}>{q.data?.zones.map((z) => (
-        <tr key={z.id}><Td>{z.name}{!z.is_active && <Badge className="ml-1">off</Badge>}</Td><Td className="max-w-xs text-xs">{z.districts.length ? z.districts.join(', ') : 'Everywhere else'}</Td><Td>৳{z.base_fee}</Td><Td>৳{z.per_extra_item_fee}</Td><Td>{z.free_over ? `৳${z.free_over}` : '—'}</Td>
+        <tr key={z.id}><Td>{z.name}{z.button_label && <Badge className="ml-1">{z.button_label}</Badge>}{!z.is_active && <Badge className="ml-1">off</Badge>}</Td><Td className="max-w-xs text-xs">{z.districts.length ? z.districts.join(', ') : 'Everywhere else'}</Td><Td>৳{z.base_fee}</Td><Td>৳{z.per_extra_item_fee}</Td><Td>{z.free_over ? `৳${z.free_over}` : '—'}</Td>
           <Td className="text-right"><Button size="sm" variant="ghost" onClick={() => setEdit({ ...z, free_over: z.free_over ?? '' })}>Edit</Button><Button size="sm" variant="ghost" className="text-red-600" onClick={() => confirm('Delete this zone?') && remove.mutate(z.id)}>✕</Button></Td></tr>))}</Table>
       <p className="px-4 py-2 text-xs text-ink-mute">The first zone listing a district wins; a zone with no districts covers everywhere else. Charge = first item + each extra item × the extra charge.</p>
       <Modal open={!!edit} onClose={() => setEdit(null)} wide title="Delivery zone" footer={<Button variant="primary" loading={save.isPending} onClick={() => save.mutate()}>Save</Button>}>
         {edit && <div className="grid gap-3 sm:grid-cols-3">
-          <Field label="Name" className="sm:col-span-3"><Input value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} /></Field>
+          <Field label="Name" className="sm:col-span-2"><Input value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} /></Field>
+          <Field label="Button label" hint="Its delivery-charge button in new orders"><Input value={edit.button_label ?? ''} maxLength={20} placeholder={edit.name ? edit.name.toUpperCase() : 'DHAKA'}
+            onChange={(e) => setEdit({ ...edit, button_label: e.target.value.toUpperCase() })} /></Field>
           <Field label="First item (৳)"><Input type="number" value={edit.base_fee} onChange={(e) => setEdit({ ...edit, base_fee: e.target.value })} /></Field>
           <Field label="Each extra item (৳)"><Input type="number" value={edit.per_extra_item_fee} onChange={(e) => setEdit({ ...edit, per_extra_item_fee: e.target.value })} /></Field>
           <Field label="Free over (৳)"><Input type="number" value={edit.free_over} onChange={(e) => setEdit({ ...edit, free_over: e.target.value })} /></Field>

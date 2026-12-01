@@ -25,6 +25,11 @@ const Checkout = z.object({
   items: z.array(z.object({ variant_id: z.string(), quantity: z.number().int().min(1).max(100) })).min(1).max(50),
   // Where the customer came from (a chat's product link, an ad), kept on the order.
   ref: z.string().max(200).optional(),
+  // A billing address other than the delivery one (left out: bill the delivery address).
+  billing: z.object({
+    name: z.string().trim().max(100).optional(), phone: z.string().max(30).optional(),
+    address: z.string().trim().min(3).max(500), area: z.string().trim().max(100).optional(), district: z.string().trim().min(2).max(60),
+  }).nullable().optional(),
 });
 const PromoInput = z.object({
   code: z.string().trim().min(2).max(40).regex(/^[A-Za-z0-9_-]+$/), description: z.string().max(300).nullable().optional(),
@@ -36,6 +41,7 @@ const PromoInput = z.object({
 const ZoneInput = z.object({
   name: z.string().trim().min(1).max(80), districts: z.array(z.string()).max(64).default([]), base_fee: z.number().min(0), per_extra_item_fee: z.number().min(0).default(0),
   free_over: z.number().min(0).nullable().optional(), eta: z.string().max(60).nullable().optional(), position: z.number().int().default(0), is_active: z.boolean().default(true),
+  button_label: z.string().trim().max(20).default(''),
 });
 
 type CartRow = { id: string; customer_id: string | null; name: string | null; phone: string | null; email: string | null; address: string | null; area: string | null;
@@ -141,7 +147,7 @@ export function registerCommerceRoutes(app: FastifyInstance, ctx: Ctx) {
     const created = await runOrderTx(ctx, async (tx, emit) => {
       const o = await createOrder(tx, {
         status: online ? 'draft' : autoConfirm ? 'confirmed' : 'pending', source: 'website', created_via: 'customer',
-        customer: { name: b.name, phone: b.phone, email: b.email || null }, shipping: { address: b.address, area: b.area, district: b.district },
+        customer: { name: b.name, phone: b.phone, email: b.email || null }, shipping: { address: b.address, area: b.area, district: b.district }, billing: b.billing ?? null,
         customer_note: b.note, payment_method: b.payment_method, items: b.items, promo_code: b.promo_code, storefront: true,
         expires_at: online ? new Date(Date.now() + checkoutSettings.online_payment_minutes * 60_000) : null,
         metadata: b.ref ? { ref: b.ref } : {},
@@ -232,14 +238,14 @@ export function registerCommerceRoutes(app: FastifyInstance, ctx: Ctx) {
   app.post('/admin/shipping/zones', { preHandler: requireStaff('settings:write') }, async (req) => {
     const b = parse(ZoneInput, req.body);
     const id = newId('zone');
-    await db.query(`INSERT INTO shipping_zones (id, name, districts, base_fee, per_extra_item_fee, free_over, eta, position, is_active) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [id, b.name, b.districts.map((d) => canonicalDistrict(d)).filter(Boolean), b.base_fee, b.per_extra_item_fee, b.free_over ?? null, b.eta ?? null, b.position, b.is_active]);
+    await db.query(`INSERT INTO shipping_zones (id, name, districts, base_fee, per_extra_item_fee, free_over, eta, position, is_active, button_label) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [id, b.name, b.districts.map((d) => canonicalDistrict(d)).filter(Boolean), b.base_fee, b.per_extra_item_fee, b.free_over ?? null, b.eta ?? null, b.position, b.is_active, b.button_label]);
     return { id };
   });
   app.post('/admin/shipping/zones/:id', { preHandler: requireStaff('settings:write') }, async (req) => {
     const b = parse(ZoneInput, req.body);
-    await db.query(`UPDATE shipping_zones SET name = $2, districts = $3, base_fee = $4, per_extra_item_fee = $5, free_over = $6, eta = $7, position = $8, is_active = $9 WHERE id = $1`,
-      [(req.params as { id: string }).id, b.name, b.districts.map((d) => canonicalDistrict(d)).filter(Boolean), b.base_fee, b.per_extra_item_fee, b.free_over ?? null, b.eta ?? null, b.position, b.is_active]);
+    await db.query(`UPDATE shipping_zones SET name = $2, districts = $3, base_fee = $4, per_extra_item_fee = $5, free_over = $6, eta = $7, position = $8, is_active = $9, button_label = $10 WHERE id = $1`,
+      [(req.params as { id: string }).id, b.name, b.districts.map((d) => canonicalDistrict(d)).filter(Boolean), b.base_fee, b.per_extra_item_fee, b.free_over ?? null, b.eta ?? null, b.position, b.is_active, b.button_label]);
     return { ok: true };
   });
   app.delete('/admin/shipping/zones/:id', { preHandler: requireStaff('settings:write') }, async (req) => {

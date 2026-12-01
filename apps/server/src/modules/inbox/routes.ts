@@ -10,6 +10,7 @@ import { deliveryRecord } from '../customers/service.ts';
 import { createOrder, runOrderTx } from '../orders/service.ts';
 import { INBOX_CHANNELS, ORDER_SOURCE, windowEndsAt } from './channels.ts';
 import { deliverAndRecord, getConversation, setAiPaused } from './service.ts';
+import { Billing } from '../orders/routes.ts';
 
 const List = z.object({
   view: z.enum(['all', 'needs_you', 'unread', 'drafts', 'ai_paused', 'ordered', 'closed']).default('all'),
@@ -113,8 +114,9 @@ export function registerInboxRoutes(app: FastifyInstance, ctx: Ctx) {
   app.post('/admin/inbox/conversations/:id/order', { preHandler: requireStaff('orders:write') }, async (req) => {
     const c = await getConversation(ctx, pid(req));
     const b = parse(z.object({
-      customer: z.object({ name: z.string().trim().min(1).max(100), phone: z.string().max(30) }),
+      customer: z.object({ name: z.string().trim().min(1).max(100), phone: z.string().max(30), alt_phone: z.string().max(30).nullable().optional() }),
       shipping: z.object({ address: z.string().trim().min(3).max(500), area: z.string().max(100).nullable().optional(), district: z.string().min(2).max(60) }),
+      billing: Billing.nullable().optional(),
       items: z.array(z.object({ variant_id: z.string().nullable().optional(), quantity: z.number().int().min(1).max(1000), unit_price: z.number().min(0).optional(), title: z.string().max(300).optional() })).min(1).max(50),
       status: z.enum(['pending', 'confirmed']).default('confirmed'), shipping_total: z.number().min(0).optional(), discount_total: z.number().min(0).optional(),
       customer_note: z.string().max(1000).nullable().optional(), advance: z.object({ amount: z.number().min(0), method: z.enum(['bkash', 'nagad', 'bank', 'cash', 'other']), reference: z.string().max(100).nullable().optional() }).nullable().optional(),

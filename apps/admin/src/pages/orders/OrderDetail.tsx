@@ -1,17 +1,20 @@
 // One order: everything about it and every action its state allows (the server says which: `actions`).
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState, type ReactNode } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Channel, ParcelStatus } from '../../components/status.tsx';
-import { Badge, Button, Card, ErrorNote, Field, Input, Modal, PageHeader, Select, Spinner, Textarea } from '../../components/ui.tsx';
+import { Badge, Button, Card, ErrorNote, Field, Input, Modal, PageHeader, Select, Spinner, Textarea, Toggle, clsx } from '../../components/ui.tsx';
 import { api, del, post } from '../../lib/api.ts';
 import { useCan } from '../../lib/auth.tsx';
 import { dateTime, label, taka } from '../../lib/format.ts';
-import { FlagModal } from './Processing.tsx';
-import { StatusLine } from './shared.tsx';
+import { FlagModal } from './Orders.tsx';
+import { SettleModal, StatusLine } from './shared.tsx';
+import { ResolveModal } from './OrderModals.tsx';
+import { useCrumb } from '../../components/TopBar.tsx';
 
 type Item = { id: string; title: string; variant_title: string | null; sku: string | null; thumbnail: string | null; quantity: number; unit_price: number;
-  fulfilled_quantity: number; shipped_quantity: number; delivered_quantity: number; returned_quantity: number; variant_id: string | null };
+  fulfilled_quantity: number; shipped_quantity: number; delivered_quantity: number; returned_quantity: number; variant_id: string | null;
+  allocated: boolean; stock_on_hand: number | null; stock_reserved: number | null };
 type Parcel = { id: string; status: string; courier: string; consignment_id: string | null; tracking_code: string | null; tracking_url: string | null; courier_status: string | null;
   issue: string | null; cod_amount: number | null; courier_fee: number; packed_at: string; shipped_at: string | null; delivered_at: string | null; actions: string[] };
 type Detail = {
@@ -28,40 +31,61 @@ type Detail = {
 
 export function OrderDetail() {
   const { id = '' } = useParams();
+  const navigate = useNavigate();
   const qc = useQueryClient();
   const can = useCan();
   const q = useQuery({ queryKey: ['order', id], queryFn: () => api<Detail>(`/admin/orders/${id}`) });
-  const [modal, setModal] = useState<null | 'cancel' | 'pay' | 'refund' | 'pack' | 'return' | 'edit' | 'flag' | 'hold' | 'production'>(null);
+  useCrumb(q.data ? `#${q.data.order.display_id}` : null);
+  const [modal, setModal] = useState<null | 'cancel' | 'pay' | 'refund' | 'pack' | 'return' | 'edit' | 'flag' | 'hold' | 'production' | 'settle' | 'resolve'>(null);
+  const sendTracking = useMutation({
+    mutationFn: () => post<{ tracking: { message: string; sent: boolean } }>(`/admin/orders/${id}/send-tracking`),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['order', id] }); qc.invalidateQueries({ queryKey: ['orders'] }); },
+  });
   const run = useMutation({
     mutationFn: ({ path, body }: { path: string; body?: unknown }) => post<Detail>(path, body ?? {}),
     onSuccess: (d) => { qc.setQueryData(['order', id], d); qc.invalidateQueries({ queryKey: ['orders'] }); qc.invalidateQueries({ queryKey: ['processing'] }); setModal(null); },
   });
   if (!q.data) return q.error ? <ErrorNote error={q.error} /> : <Spinner />;
   const { order: o, actions, money, economics: e, delivery_record: dr } = q.data;
+  // Items taken without stock behind them, and whether what's free on the shelf now covers them all.
+  const free = (i: Item) => Math.max(0, (i.stock_on_hand ?? 0) - (i.stock_reserved ?? 0));
+  const unallocated = (o.items as Item[]).filter((i) => !i.allocated);
+  // With a courier (booked or on its way): the tracking link can be sent.
+  const booked = (o.parcels as Parcel[]).some((p) => p.consignment_id && (p.status === 'packed' || p.status === 'shipped'));
+  // Delivered or coming back, nothing still with the courier, not settled yet: the courier's real charge can be entered.
+  const canSettle = ['delivered', 'returning'].includes(o.stage) && !o.settled_at && !(o.parcels as Parcel[]).some((p) => p.status === 'packed' || p.status === 'shipped');
+  const stockIn = unallocated.every((i) => i.stock_on_hand === null || free(i) >= i.quantity);
   const has = (a: string) => actions.includes(a) && can('orders:write');
   const act = (path: string, body?: unknown) => run.mutate({ path, body });
   return (
     <>
       <div className="print:hidden">
       <PageHeader
-        back={<Link to="/orders" className="text-sm text-brand no-print">‹ Orders</Link>}
         title={<span className="flex flex-wrap items-center gap-2">Order #{o.display_id}{o.created_via === 'ai' && <Badge tone="brand">✦ taken by the AI</Badge>}
           {o.order_type !== 'ready_stock' && <Badge tone="purple">{label(o.order_type)}{o.production_status ? `: ${label(o.production_status)}` : ''}</Badge>}
           {o.on_hold && <Badge tone="orange">On hold{o.hold_reason ? `: ${o.hold_reason}` : ''}</Badge>}</span>}
         subtitle={<span className="flex flex-wrap items-center gap-2"><StatusLine o={o as never} /><Channel c={o.source} /><span>placed {dateTime(o.placed_at ?? o.created_at)}</span></span>}
         actions={<div className="no-print flex flex-wrap gap-2">
           {has('place') && <Button variant="primary" onClick={() => act(`/admin/orders/${id}/place`, { confirm: true })}>Approve & confirm</Button>}
-          {has('confirm') && <Button variant="primary" onClick={() => act(`/admin/orders/${id}/confirm`)}>Confirm</Button>}
+          {unallocated.length > 0 && ['draft', 'pending', 'confirmed'].includes(o.status) && <Button variant={stockIn ? 'primary' : 'secondary'} onClick={() => act(`/admin/orders/${id}/allocate`)}>Allocate stock</Button>}
+          {has('confirm') && <Button variant={unallocated.length ? 'secondary' : 'primary'} onClick={() => act(`/admin/orders/${id}/confirm`)}>Confirm</Button>}
           {has('start_production') && <Button onClick={() => act(`/admin/orders/${id}/production`, { to: 'in_production' })}>Start production</Button>}
           {has('production_ready') && <Button variant="primary" onClick={() => setModal('production')}>Production ready</Button>}
           {has('create_parcel') && <Button variant="primary" onClick={() => setModal('pack')}>Pack</Button>}
+          {o.stage === 'flagged' && can('orders:write') && <Button variant="primary" onClick={() => setModal('resolve')}>Resolve…</Button>}
+          {canSettle && <Button variant="primary" onClick={() => { run.reset(); setModal('settle'); }}>Settle courier charge</Button>}
+          {booked && <Button title={`SMS to ${o.customer_phone}${o.conversation ? ' and a message in the chat' : ''}`} loading={sendTracking.isPending} onClick={() => sendTracking.mutate()}>
+            {o.tracking_sent_at ? 'Resend tracking link' : 'Send tracking link'}</Button>}
+          {o.settled_at && <Badge tone="green">✓ Settled {dateTime(o.settled_at)}</Badge>}
           {has('complete') && <Button onClick={() => act(`/admin/orders/${id}/complete`)}>Mark completed</Button>}
           {has('hold') && <Button onClick={() => setModal('hold')}>Hold</Button>}
           {has('release_hold') && <Button onClick={() => act(`/admin/orders/${id}/hold`, { hold: false })}>Release hold</Button>}
           <Button onClick={() => window.print()}>Print invoice</Button>
           {has('cancel') && <Button variant="ghost" className="text-red-600" onClick={() => setModal('cancel')}>Cancel order</Button>}
         </div>} />
-      <ErrorNote error={run.error} />
+      <ErrorNote error={run.error ?? sendTracking.error} />
+      {sendTracking.data && <div className={clsx('mt-2 rounded-lg px-3 py-2 text-sm', sendTracking.data.tracking.sent ? 'bg-[#EAF9D6] text-[#2F5B06]' : 'bg-amber-50 text-amber-800')}>
+        Tracking link: {sendTracking.data.tracking.message.replace(/^#\d+: /, '')}</div>}
       <div className="mt-3 grid gap-4 lg:grid-cols-[1fr_320px]">
         <div className="space-y-4">
           <Card title="Items" padded={false} actions={has('edit_items') ? <span className="text-xs text-ink-mute">Items can be changed until confirmed</span> : null}>
@@ -71,7 +95,8 @@ export function OrderDetail() {
                   {i.thumbnail ? <img src={i.thumbnail} alt="" className="h-10 w-10 rounded object-cover" /> : <span className="h-10 w-10 rounded bg-slate-100" />}
                   <div className="flex-1"><div>{i.title}{i.variant_title && <span className="text-ink-mute"> · {i.variant_title}</span>}</div>
                     <div className="text-xs text-ink-mute">{i.sku ?? (i.variant_id ? '' : 'custom item')} {i.delivered_quantity ? `· ${i.delivered_quantity} delivered` : i.shipped_quantity ? `· ${i.shipped_quantity} shipped` : i.fulfilled_quantity ? `· ${i.fulfilled_quantity} packed` : ''}
-                      {i.returned_quantity ? ` · ${i.returned_quantity} returned` : ''}</div></div>
+                      {i.returned_quantity ? ` · ${i.returned_quantity} returned` : ''}</div>
+                    {!i.allocated && <div className="mt-1"><Badge tone={free(i) >= i.quantity ? 'green' : 'orange'}>{free(i) >= i.quantity ? `Unallocated · ${free(i)} free now, allocate` : `Unallocated · ${free(i)} free, needs ${i.quantity}`}</Badge></div>}</div>
                   <div className="tabular-nums">{i.quantity} × {taka(i.unit_price)}</div>
                   <div className="w-24 text-right font-medium tabular-nums">{taka(i.quantity * i.unit_price)}</div>
                 </div>
@@ -127,8 +152,17 @@ export function OrderDetail() {
           <Card title="Customer" actions={has('edit_contact') ? <Button size="sm" className="no-print" onClick={() => setModal('edit')}>Edit</Button> : null}>
             <div className="space-y-1 text-sm">
               <div className="font-medium">{o.customer_id ? <Link className="text-brand" to={`/customers/${o.customer_id}`}>{o.customer_name}</Link> : o.customer_name}</div>
-              <div><a href={`tel:${o.customer_phone}`} className="text-brand">{o.customer_phone}</a>{o.customer_email && <span className="block text-ink-mute">{o.customer_email}</span>}</div>
-              <div className="text-ink-soft">{o.shipping_address}{o.shipping_area ? `, ${o.shipping_area}` : ''}, <b>{o.shipping_district}</b></div>
+              <div><a href={`tel:${o.customer_phone}`} className="text-brand">{o.customer_phone}</a>
+                {o.customer_alt_phone && <span className="block text-ink-mute">Alt <a href={`tel:${o.customer_alt_phone}`} className="text-brand">{o.customer_alt_phone}</a></span>}
+                {o.customer_email && <span className="block text-ink-mute">{o.customer_email}</span>}</div>
+              <div className="grid gap-3 pt-1 sm:grid-cols-2 lg:grid-cols-1">
+                <div><div className="text-[11px] font-semibold uppercase tracking-wider text-ink-mute">Delivery</div>
+                  <div className="text-ink-soft">{o.shipping_address}{o.shipping_area ? `, ${o.shipping_area}` : ''}, <b>{o.shipping_district}</b></div></div>
+                <div><div className="text-[11px] font-semibold uppercase tracking-wider text-ink-mute">Billing</div>
+                  {o.billing_same_as_shipping ? <div className="text-ink-mute">Same as delivery</div> : <div className="text-ink-soft">
+                    {(o.billing_name || o.billing_phone) && <div className="font-medium text-ink">{[o.billing_name, o.billing_phone].filter(Boolean).join(' · ')}</div>}
+                    {o.billing_address}{o.billing_area ? `, ${o.billing_area}` : ''}, <b>{o.billing_district}</b></div>}</div>
+              </div>
               {o.customer_note && <div className="rounded-md bg-amber-50 p-2 text-amber-900">“{o.customer_note}”</div>}
               {o.conversation && <Link to={`/inbox/${o.conversation.id}`} className="block text-brand">Open the chat ({o.conversation.channel}) ›</Link>}
             </div>
@@ -176,6 +210,11 @@ export function OrderDetail() {
       <ReturnModal open={modal === 'return'} items={o.items} onClose={() => setModal(null)} busy={run.isPending} error={run.error} canRefund={can('orders:refund')}
         onSave={(b) => act(`/admin/orders/${id}/returns`, b)} />
       <EditModal open={modal === 'edit'} o={o} onClose={() => setModal(null)} busy={run.isPending} error={run.error} onSave={(b) => act(`/admin/orders/${id}/edit`, b)} />
+      <SettleModal order={modal === 'settle' ? { display_id: o.display_id, parcels: o.parcels as Parcel[] } : null} onClose={() => setModal(null)}
+        busy={run.isPending} error={run.error} onSettle={(fees) => act(`/admin/orders/${id}/settle`, { fees })} />
+      <ResolveModal order={modal === 'resolve' ? { id: o.id, display_id: o.display_id, outstanding: money.outstanding, open_flags: o.flags.filter((f) => f.status === 'open') } : null}
+        canDelete={can('orders:delete_order')} onClose={() => setModal(null)}
+        onDone={(deleted) => { setModal(null); if (deleted) navigate('/orders'); else { qc.invalidateQueries({ queryKey: ['order', id] }); qc.invalidateQueries({ queryKey: ['orders'] }); } }} />
       <FlagModal open={modal === 'flag'} onClose={() => setModal(null)} onSave={(f) => act(`/admin/orders/${id}/flags`, f)} />
       <TextModal open={modal === 'hold'} title="Put on hold" fieldLabel="Why?" onClose={() => setModal(null)} onSave={(t) => act(`/admin/orders/${id}/hold`, { hold: true, reason: t || null })} />
       <TextModal open={modal === 'production'} title="Production ready" fieldLabel="What did making it cost? (৳)" number onClose={() => setModal(null)}
@@ -339,17 +378,33 @@ function ReturnModal({ open, onClose, onSave, items, busy, error, canRefund }: {
 }
 
 function EditModal({ open, o, onClose, onSave, busy, error }: { open: boolean; o: Detail['order']; onClose: () => void; onSave: (b: unknown) => void; busy: boolean; error: unknown }) {
+  const [alt, setAlt] = useState<string>(o.customer_alt_phone ?? '');
   const [f, setF] = useState({ customer_name: o.customer_name, customer_phone: o.customer_phone, shipping_address: o.shipping_address, shipping_area: o.shipping_area ?? '', shipping_district: o.shipping_district, customer_note: o.customer_note ?? '' });
+  const billingOf = () => ({ same: !!o.billing_same_as_shipping, name: o.billing_name ?? '', phone: o.billing_phone ?? '', address: o.billing_address ?? '', area: o.billing_area ?? '', district: o.billing_district ?? '' });
+  const [bill, setBill] = useState(billingOf);
+  // Only send billing when it changed, so an edit to the delivery address doesn't log a billing change.
+  const billingBody = () => (JSON.stringify(bill) === JSON.stringify(billingOf()) ? {}
+    : { billing: bill.same ? null : { name: bill.name || null, phone: bill.phone || null, address: bill.address, area: bill.area || null, district: bill.district } });
   const districts = useQuery({ queryKey: ['districts'], queryFn: () => api<{ districts: string[] }>('/store/districts'), staleTime: Infinity, enabled: open });
   return (
-    <Modal open={open} onClose={onClose} title="Edit customer & address" footer={<><Button onClick={onClose}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => onSave({ ...f, shipping_area: f.shipping_area || null, customer_note: f.customer_note || null })}>Save</Button></>}>
+    <Modal open={open} onClose={onClose} title="Edit customer & address" footer={<><Button onClick={onClose}>Cancel</Button><Button variant="primary" loading={busy} onClick={() => onSave({ ...f, shipping_area: f.shipping_area || null, customer_note: f.customer_note || null, ...billingBody(),
+      ...(alt.trim() !== (o.customer_alt_phone ?? '') ? { customer_alt_phone: alt.trim() || null } : {}) })}>Save</Button></>}>
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Name"><Input value={f.customer_name} onChange={(e) => setF({ ...f, customer_name: e.target.value })} /></Field>
         <Field label="Mobile"><Input value={f.customer_phone} onChange={(e) => setF({ ...f, customer_phone: e.target.value })} /></Field>
+        <Field label="Alternative number" className="sm:col-span-2"><Input value={alt} placeholder="Optional" onChange={(e) => setAlt(e.target.value)} /></Field>
         <Field label="Address" className="sm:col-span-2"><Textarea value={f.shipping_address} onChange={(e) => setF({ ...f, shipping_address: e.target.value })} /></Field>
         <Field label="Area"><Input value={f.shipping_area} onChange={(e) => setF({ ...f, shipping_area: e.target.value })} /></Field>
         <Field label="District"><Select value={f.shipping_district} onChange={(e) => setF({ ...f, shipping_district: e.target.value })}>{districts.data?.districts.map((x) => <option key={x}>{x}</option>)}</Select></Field>
         <Field label="Note" className="sm:col-span-2"><Input value={f.customer_note} onChange={(e) => setF({ ...f, customer_note: e.target.value })} /></Field>
+        <div className="border-t border-line pt-3 sm:col-span-2"><Toggle checked={bill.same} onChange={(v) => setBill({ ...bill, same: v })} label="Billing address same as delivery" /></div>
+        {!bill.same && <>
+          <Field label="Billing name"><Input value={bill.name} placeholder={f.customer_name} onChange={(e) => setBill({ ...bill, name: e.target.value })} /></Field>
+          <Field label="Billing mobile"><Input value={bill.phone} placeholder="Optional" onChange={(e) => setBill({ ...bill, phone: e.target.value })} /></Field>
+          <Field label="Billing address" className="sm:col-span-2"><Textarea value={bill.address} onChange={(e) => setBill({ ...bill, address: e.target.value })} /></Field>
+          <Field label="Billing area"><Input value={bill.area} onChange={(e) => setBill({ ...bill, area: e.target.value })} /></Field>
+          <Field label="Billing district"><Select value={bill.district} onChange={(e) => setBill({ ...bill, district: e.target.value })}><option value="">Choose…</option>{districts.data?.districts.map((x) => <option key={x}>{x}</option>)}</Select></Field>
+        </>}
       </div><ErrorNote error={error} />
     </Modal>
   );
@@ -372,7 +427,12 @@ function Invoice({ o }: { o: Detail['order'] }) {
     <div className="hidden p-8 text-sm print:block">
       <div className="flex justify-between"><div><div className="text-xl font-bold">{s.name}</div><div>{s.invoice_phone || s.order_phone}</div><div>{s.invoice_email || s.email}</div><div>{s.invoice_address || s.address}</div></div>
         <div className="text-right"><div className="text-2xl font-bold">INVOICE</div><div>#{o.display_id}</div><div>{new Date(o.placed_at ?? o.created_at).toLocaleDateString('en-GB')}</div></div></div>
-      <div className="mt-6"><b>Bill to:</b> {o.customer_name}, {o.customer_phone}<br />{o.shipping_address}{o.shipping_area ? `, ${o.shipping_area}` : ''}, {o.shipping_district}</div>
+      <div className="mt-6 grid grid-cols-2 gap-6">
+        <div><b>Bill to</b><br />{o.billing_same_as_shipping
+          ? <>{o.customer_name}, {o.customer_phone}<br />{o.shipping_address}{o.shipping_area ? `, ${o.shipping_area}` : ''}, {o.shipping_district}</>
+          : <>{o.billing_name || o.customer_name}{(o.billing_phone || o.customer_phone) ? `, ${o.billing_phone || o.customer_phone}` : ''}<br />{o.billing_address}{o.billing_area ? `, ${o.billing_area}` : ''}, {o.billing_district}</>}</div>
+        <div><b>Ship to</b><br />{o.customer_name}, {o.customer_phone}<br />{o.shipping_address}{o.shipping_area ? `, ${o.shipping_area}` : ''}, {o.shipping_district}</div>
+      </div>
       <table className="mt-6 w-full border-collapse"><thead><tr className="border-b text-left"><th className="py-1">Item</th><th>Qty</th><th className="text-right">Price</th><th className="text-right">Amount</th></tr></thead>
         <tbody>{o.items.map((i) => <tr key={i.id} className="border-b"><td className="py-1">{i.title}{i.variant_title ? ` — ${i.variant_title}` : ''}</td><td>{i.quantity}</td><td className="text-right">{taka(i.unit_price)}</td><td className="text-right">{taka(i.unit_price * i.quantity)}</td></tr>)}</tbody></table>
       <div className="ml-auto mt-4 w-64 space-y-1"><Row k="Subtotal" v={taka(o.subtotal)} /><Row k="Delivery" v={taka(o.shipping_total)} />{Number(o.discount_total) > 0 && <Row k="Discount" v={`−${taka(o.discount_total)}`} />}

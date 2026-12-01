@@ -1,68 +1,71 @@
-// Pieces shared by the order screens: the order card, the stage list, packing slips.
-import { Link } from 'react-router-dom';
-import { Channel, FulfilStatus, OrderStatus, ParcelStatus, PaymentStatus } from '../../components/status.tsx';
-import { Badge, clsx } from '../../components/ui.tsx';
-import { ago, label, taka } from '../../lib/format.ts';
+// Pieces shared by the order screens: the order type, the stage list, settling, packing slips.
+// (The order lists themselves, list and cards, are in OrderViews.tsx.)
+import { useEffect, useState } from 'react';
+import { FulfilStatus, OrderStatus, PaymentStatus } from '../../components/status.tsx';
+import { Button, ErrorNote, Input, Modal } from '../../components/ui.tsx';
+import { label, taka } from '../../lib/format.ts';
 
 export type OrderCard = {
   id: string; display_id: number; status: string; payment_status: string; fulfillment_status: string; order_type: string; production_status: string | null;
   source: string; created_via: string; customer_name: string; customer_phone: string; shipping_address: string; shipping_area: string | null; shipping_district: string;
   customer_note: string | null; payment_method: string; subtotal: number; shipping_total: number; discount_total: number; total: number; paid_total: number; outstanding: number;
   on_hold: boolean; hold_reason: string | null; placed_at: string; stage: string; waiting_since: string | null; conversation_id: string | null;
-  items: { id: string; title: string; variant_title: string | null; sku: string | null; thumbnail: string | null; quantity: number; unit_price: number; remaining: number }[];
-  parcels: { id: string; status: string; courier: string; consignment_id: string | null; tracking_code: string | null; courier_status: string | null; issue: string | null; cod_amount: number | null }[];
+  unallocated: number; stock_in: boolean; settled_at: string | null; customer_alt_phone: string | null; tracking_sent_at: string | null; created_by_name: string | null;
+  items: { id: string; title: string; variant_title: string | null; sku: string | null; thumbnail: string | null; quantity: number; unit_price: number; remaining: number; allocated: boolean }[];
+  parcels: { id: string; status: string; courier: string; consignment_id: string | null; tracking_code: string | null; tracking_url?: string | null; courier_status: string | null; issue: string | null; cod_amount: number | null;
+    courier_fee: number; fee_confirmed: boolean }[];
   open_flags: { id: string; type: string; note: string | null; follow_up_on: string | null }[];
 };
 
 export const STAGES = [
-  { value: 'to_confirm', label: 'To confirm', help: 'Placed: call the customer and confirm' },
+  { value: 'flagged', label: 'Flagged', help: 'Flagged for a follow-up: resolve each one to send it back to its stage, cancel or delete it, or record it as delivered directly' },
+  { value: 'to_confirm', label: 'To confirm', help: 'Placed: call the customer and confirm. Unallocated orders wait here until their stock comes in' },
   { value: 'in_production', label: 'In production', help: 'Pre-orders and custom pieces being made' },
-  { value: 'to_pack', label: 'To pack', help: 'Confirmed: pack and book the courier' },
-  { value: 'to_ship', label: 'Packed', help: 'Waiting for the courier to pick up' },
-  { value: 'in_transit', label: 'In transit', help: 'With the courier' },
-  { value: 'returning', label: 'Coming back', help: 'Refused or returned: receive it when it arrives' },
-  { value: 'to_collect', label: 'To collect', help: 'Delivered, money still owed' },
-  { value: 'done', label: 'Done today', help: 'Completed or cancelled today' },
+  { value: 'to_pack', label: 'To pack', help: 'Confirmed and in stock: Book courier sends it to Courier booked; Mark as packed (sending it yourself) to Packed' },
+  { value: 'to_ship', label: 'Packed', help: 'Packed without a courier (or the booking failed): book one, or press Dispatched when it leaves' },
+  { value: 'courier_booked', label: 'Courier booked', help: 'Booked, waiting for pickup: press Dispatched when the courier takes it (the courier sync also moves it when the courier reports it picked up)' },
+  { value: 'in_transit', label: 'In transit', help: 'With the courier until delivered: mark delivered, or the courier sync updates it on its own (every 30 minutes)' },
+  { value: 'delivered', label: 'Delivered', help: "Delivered: settle each with what the courier actually charged. Charges the courier stated when booking settle on their own" },
+  { value: 'returning', label: 'Coming back', help: 'Refused or returned: receive the parcel when it arrives, and settle the return charge' },
+  { value: 'settled', label: 'Settled', help: "Done: delivered or returned, with the courier's actual charge recorded" },
 ] as const;
+// Tabs that only show while they hold orders (or are open).
+export const WHEN_USED: string[] = ['flagged', 'in_production', 'to_ship', 'returning'];
+// Tabs where the consignment column shows, and those that also show each parcel's courier charge.
+export const CONSIGNMENT_TABS = ['courier_booked', 'in_transit', 'delivered', 'returning', 'settled'];
+export const CHARGE_TABS = ['delivered', 'returning', 'settled'];
 
-export function OrderCardRow({ o, selected, onSelect }: { o: OrderCard; selected?: boolean; onSelect?: (v: boolean) => void }) {
-  const parcel = o.parcels[o.parcels.length - 1];
+// Settle an order: enter what the courier actually charged for each parcel that finished its trip, then close it.
+export function SettleModal({ order, onClose, onSettle, busy, error }: {
+  order: { display_id: number; parcels: { id: string; status: string; courier: string; consignment_id: string | null; courier_fee: number | string }[] } | null;
+  onClose: () => void; onSettle: (fees: { parcel_id: string; courier_fee: number }[]) => void; busy?: boolean; error?: unknown;
+}) {
+  const parcels = (order?.parcels ?? []).filter((p) => ['delivered', 'returning', 'returned'].includes(p.status));
+  const [fees, setFees] = useState<Record<string, string>>({});
+  useEffect(() => { if (order) setFees(Object.fromEntries(parcels.map((p) => [p.id, String(Number(p.courier_fee))]))); }, [order?.display_id]); // eslint-disable-line react-hooks/exhaustive-deps
+  const total = parcels.reduce((n, p) => n + (Number(fees[p.id]) || 0), 0);
+  const valid = parcels.every((p) => fees[p.id] !== '' && Number(fees[p.id]) >= 0);
   return (
-    <div className={clsx('flex gap-3 px-4 py-3 transition hover:bg-slate-50', selected && 'bg-brand-soft/60')}>
-      {onSelect && <input type="checkbox" className="mt-1 h-4 w-4 accent-brand" checked={!!selected} onChange={(e) => onSelect(e.target.checked)} aria-label={`Select order ${o.display_id}`} />}
-      <Link to={`/orders/${o.id}`} className="grid min-w-0 flex-1 gap-2 sm:grid-cols-[1fr_auto]">
-        <div className="min-w-0 space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold">#{o.display_id}</span>
-            <span className="truncate">{o.customer_name}</span>
-            <span className="text-sm text-ink-mute">{o.customer_phone}</span>
-            <Channel c={o.source} />
-            {o.created_via === 'ai' && <Badge tone="brand">✦ AI</Badge>}
-            {o.order_type !== 'ready_stock' && <Badge tone="purple">{label(o.order_type)}</Badge>}
-            {o.on_hold && <Badge tone="orange">On hold{o.hold_reason ? `: ${o.hold_reason}` : ''}</Badge>}
-            {o.open_flags.map((f) => <Badge key={f.id} tone="red">⚑ {label(f.type)}{f.follow_up_on ? ` · ${f.follow_up_on}` : ''}</Badge>)}
-          </div>
-          <div className="truncate text-sm text-ink-soft">{o.shipping_address}{o.shipping_area ? `, ${o.shipping_area}` : ''}, <b>{o.shipping_district}</b></div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {o.items.slice(0, 4).map((i) => (
-              <span key={i.id} className="inline-flex items-center gap-1.5 rounded-md bg-slate-100 py-0.5 pl-0.5 pr-2 text-xs">
-                {i.thumbnail ? <img src={i.thumbnail} alt="" className="h-5 w-5 rounded object-cover" /> : <span className="h-5 w-5 rounded bg-slate-200" />}
-                {i.quantity} × {i.title}{i.variant_title ? ` (${i.variant_title})` : ''}
-              </span>
-            ))}
-            {o.items.length > 4 && <span className="text-xs text-ink-mute">+{o.items.length - 4} more</span>}
-          </div>
-          {o.customer_note && <div className="text-xs text-amber-800">Note: {o.customer_note}</div>}
-        </div>
-        <div className="flex flex-row flex-wrap items-center gap-2 sm:flex-col sm:items-end">
-          <span className="font-semibold tabular-nums">{taka(o.total)}</span>
-          <PaymentStatus s={o.payment_status} method={o.payment_method} />
-          {parcel ? <span className="flex items-center gap-1"><ParcelStatus s={parcel.status} /><span className="text-xs text-ink-mute">{parcel.courier !== 'manual' ? label(parcel.courier) : ''}{parcel.courier_status ? ` · ${parcel.courier_status}` : ''}</span></span>
-            : <span className="text-xs text-ink-mute">waiting {ago(o.waiting_since ?? o.placed_at).replace(' ago', '')}</span>}
-          {parcel?.issue && <span className="max-w-[16rem] truncate text-xs text-red-600" title={parcel.issue}>⚠ {parcel.issue}</span>}
-        </div>
-      </Link>
-    </div>
+    <Modal open={!!order} onClose={onClose} title={`Settle order #${order?.display_id ?? ''}`}
+      footer={<><Button onClick={onClose}>Cancel</Button><Button variant="primary" loading={busy} disabled={!valid}
+        onClick={() => onSettle(parcels.map((p) => ({ parcel_id: p.id, courier_fee: Number(fees[p.id]) })))}>Settle · {taka(total)} charged</Button></>}>
+      <p className="mb-3 text-sm text-ink-soft">Enter what the courier actually charged (from its invoice or payout). It replaces the booked rate in the order's profit.</p>
+      <div className="space-y-2">
+        {parcels.map((p) => (
+          <label key={p.id} className="flex items-center gap-3 rounded-lg border border-line p-3">
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-medium">{p.courier === 'manual' ? 'Own delivery' : label(p.courier)} · {label(p.status)}</span>
+              <span className="block font-mono text-xs text-ink-mute">{p.consignment_id ?? 'no consignment'}</span>
+            </span>
+            <span className="text-sm text-ink-mute">৳</span>
+            <span className="w-28 shrink-0">
+              <Input type="number" min={0} step="1" className="text-right tabular-nums" value={fees[p.id] ?? ''} onChange={(e) => setFees({ ...fees, [p.id]: e.target.value })} aria-label="Courier charge" />
+            </span>
+          </label>
+        ))}
+      </div>
+      <div className="mt-3"><ErrorNote error={error} /></div>
+    </Modal>
   );
 }
 

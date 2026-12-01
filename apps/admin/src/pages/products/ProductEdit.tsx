@@ -6,6 +6,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Button, Card, ErrorNote, Field, Input, PageHeader, Select, Spinner, Textarea, Toggle } from '../../components/ui.tsx';
 import { api, del, post, upload } from '../../lib/api.ts';
 import { useCan } from '../../lib/auth.tsx';
+import { useCrumb } from '../../components/TopBar.tsx';
 
 type Variant = { id?: string; title: string; sku: string; options: Record<string, string>; price: number; compare_at_price: number | null; cost_price: number; manage_inventory: boolean;
   allow_backorder: boolean; low_stock_threshold: number; weight_grams: number | null; stock_on_hand?: number; available?: number | null; initial_stock?: number };
@@ -44,6 +45,7 @@ export function ProductEdit() {
     brands: (await api<{ brands: { id: string; name: string }[] }>('/admin/brands')).brands,
   }) });
   const [f, setF] = useState<Form | null>(isNew ? blank() : null);
+  useCrumb(isNew ? null : p.data?.product?.title);
   useEffect(() => {
     if (!p.data) return;
     const x = p.data.product;
@@ -72,7 +74,7 @@ export function ProductEdit() {
   const w = can('products:write');
   return (
     <>
-      <PageHeader title={isNew ? 'New product' : f.title} back={<Link to="/products" className="text-sm text-brand">‹ Products</Link>}
+      <PageHeader title={isNew ? 'New product' : f.title}
         actions={<>{!isNew && can('products:delete') && <Button variant="ghost" className="text-red-600" onClick={() => confirm('Delete this product? Past orders keep it.') && remove.mutate()}>Delete</Button>}
           {!isNew && <a href={`${import.meta.env.VITE_STOREFRONT_URL ?? 'http://localhost:8000'}/products/${p.data?.product.handle}`} target="_blank" rel="noreferrer"><Button>View on site ↗</Button></a>}
           <Button variant="primary" disabled={!w} loading={save.isPending} onClick={() => save.mutate()}>Save</Button></>} />

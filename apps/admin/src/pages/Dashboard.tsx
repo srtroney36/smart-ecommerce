@@ -9,7 +9,7 @@ import { num, taka, waited } from '../lib/format.ts';
 
 type Dash = {
   today: { orders: number; sales: number; ai_orders: number; website: number };
-  processing: { stages: Record<string, { count: number; oldest_waiting_minutes: number | null }>; flags_open: number; follow_ups_due: number; ai_drafts: number };
+  processing: { stages: Record<string, { count: number; oldest_waiting_minutes: number | null }>; flags_open: number; follow_ups_due: number; ai_drafts: number; unallocated: number };
   inbox: { open: number; needs_human: number; unread: number; drafts: number };
   low_stock: number;
   last_30_days: { by_day: { day: string; orders: number; revenue: number; profit: number }[]; totals: { orders: number; delivery_success_rate: number | null; average_order_value: number }; profit: { revenue: number; gross_profit: number; net_profit: number } } | null;
@@ -21,12 +21,14 @@ export function Dashboard() {
   if (!d.data) return <Spinner />;
   const { today, processing: p, inbox, last_30_days: m } = d.data;
   const todo = [
-    { n: p.stages.to_confirm?.count, label: 'orders to confirm', to: '/orders?stage=to_confirm', wait: p.stages.to_confirm?.oldest_waiting_minutes },
-    { n: p.stages.to_pack?.count, label: 'to pack', to: '/orders?stage=to_pack', wait: p.stages.to_pack?.oldest_waiting_minutes },
-    { n: p.stages.to_ship?.count, label: 'packed, waiting for pickup', to: '/orders?stage=to_ship', wait: p.stages.to_ship?.oldest_waiting_minutes },
-    { n: p.stages.returning?.count, label: 'parcels coming back', to: '/orders?stage=returning' },
-    { n: p.ai_drafts, label: 'orders the AI drafted', to: '/orders/all?status=draft' },
-    { n: p.follow_ups_due, label: 'follow-ups due', to: '/orders/all?flagged=true' },
+    { n: p.stages.to_confirm?.count, label: 'orders to confirm', to: '/orders?stage=to_confirm&range=all', wait: p.stages.to_confirm?.oldest_waiting_minutes },
+    { n: p.unallocated, label: 'orders waiting for stock (unallocated)', to: '/orders?stage=to_confirm&range=all' },
+    { n: p.stages.to_pack?.count, label: 'to pack', to: '/orders?stage=to_pack&range=all', wait: p.stages.to_pack?.oldest_waiting_minutes },
+    { n: p.stages.to_ship?.count, label: 'packed, no courier booked', to: '/orders?stage=to_ship&range=all', wait: p.stages.to_ship?.oldest_waiting_minutes },
+    { n: p.stages.courier_booked?.count, label: 'booked, waiting for pickup', to: '/orders?stage=courier_booked&range=all', wait: p.stages.courier_booked?.oldest_waiting_minutes },
+    { n: p.stages.returning?.count, label: 'parcels coming back', to: '/orders?stage=returning&range=all' },
+    { n: p.ai_drafts, label: 'orders the AI drafted', to: '/orders?status=draft&range=all' },
+    { n: p.follow_ups_due, label: 'follow-ups due', to: '/orders?flagged=true&range=all' },
     { n: inbox.needs_human, label: 'chats need you', to: '/inbox' },
     { n: inbox.drafts, label: 'AI replies waiting for approval', to: '/inbox' },
     { n: d.data.low_stock, label: 'products low on stock', to: '/inventory?low=true' },

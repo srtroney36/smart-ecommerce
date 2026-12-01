@@ -40,7 +40,7 @@ export function Inbox() {
   const counts = useQuery({ queryKey: ['inbox-counts'], queryFn: () => api<Record<string, number>>('/admin/inbox/counts') });
   const list = useQuery({ queryKey: ['inbox', view, channel, q], queryFn: () => api<{ conversations: ConvRow[] }>('/admin/inbox/conversations', { query: { view, channel, q, limit: 100 } }) });
   return (
-    <div className="flex h-[calc(100vh-0px)] max-md:h-[calc(100vh-56px)]">
+    <div className="flex h-[calc(100vh-44px)]">
       <div className={clsx('flex w-full flex-col border-r border-line bg-white md:w-80 md:shrink-0', id && 'max-md:hidden')}>
         <div className="space-y-2 border-b border-line p-3">
           <div className="flex items-center justify-between"><h1 className="font-semibold">Inbox</h1><Link to="/ai" className="text-xs text-brand">AI settings ›</Link></div>
@@ -277,7 +277,7 @@ function CreateOrderModal({ open, onClose, t, onDone }: { open: boolean; onClose
   useEffect(() => {
     if (!open || draft || (variantIds.length && !products.data)) return;
     const d = emptyDraft();
-    d.customer = { name: co.name || t.conversation.name || '', phone: co.phone || t.conversation.phone || '' };
+    d.customer = { name: co.name || t.conversation.name || '', phone: co.phone || t.conversation.phone || '', alt_phone: '' };
     d.shipping = { address: co.address ?? '', area: co.area ?? '', district: co.district ?? '' };
     d.items = (co.items ?? []).map((i) => { const v = products.data?.find((x) => x.id === i.variant_id); return v ? { variant_id: v.id, title: v.product_title, variant_title: v.title === 'Default' ? null : v.title, quantity: i.quantity, unit_price: v.price, available: v.available } : null; })
       .filter((x): x is NonNullable<typeof x> => !!x);

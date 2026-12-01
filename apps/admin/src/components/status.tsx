@@ -18,6 +18,8 @@ export const ChatStage = ({ s }: { s: string }) => <Badge tone={STAGE[s] ?? 'gre
 const CHANNEL: Record<string, { label: string; icon: string }> = {
   messenger: { label: 'Messenger', icon: 'ⓜ' }, instagram: { label: 'Instagram', icon: '◎' }, whatsapp: { label: 'WhatsApp', icon: '✆' },
   web: { label: 'Website chat', icon: '◍' }, webchat: { label: 'Website chat', icon: '◍' }, website: { label: 'Website', icon: '⌂' },
-  phone: { label: 'Phone', icon: '☎' }, walk_in: { label: 'Walk-in', icon: '⚑' }, facebook: { label: 'Facebook', icon: 'f' }, other: { label: 'Other', icon: '·' },
+  tiktok: { label: 'TikTok', icon: '♪' }, phone: { label: 'Phone', icon: '☎' }, walk_in: { label: 'Walk-in', icon: '⚑' }, facebook: { label: 'Facebook', icon: 'f' }, other: { label: 'Other', icon: '·' },
 };
+// A channel's name and mark, for places that style it themselves.
+export const channelOf = (c: string) => CHANNEL[c] ?? { label: label(c), icon: '·' };
 export const Channel = ({ c }: { c: string }) => <span className="inline-flex items-center gap-1 text-xs text-ink-soft"><span aria-hidden>{CHANNEL[c]?.icon ?? '·'}</span>{CHANNEL[c]?.label ?? label(c)}</span>;

@@ -12,7 +12,7 @@ type T = { display_id: number; status: string; fulfillment_status: string; total
 function Tracker() {
   const params = useSearchParams();
   const [order, setOrder] = useState(params.get('order') ?? '');
-  const [phone, setPhone] = useState('');
+  const [phone, setPhone] = useState(params.get('phone') ?? '');
   const [t, setT] = useState<T | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [pageDoc, setPageDoc] = useState<{ title: string; content: string } | null>(null);
@@ -23,11 +23,13 @@ function Tracker() {
       .catch(() => {});
   }, []);
 
-  const look = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const lookup = async () => {
     setErr(null);
     try { setT((await store<{ order: T }>(`/store/track?order=${encodeURIComponent(order)}&phone=${encodeURIComponent(phone)}`)).order); } catch (x) { setErr((x as Error).message); setT(null); }
   };
+  const look = (e: React.FormEvent) => { e.preventDefault(); void lookup(); };
+  // A tracking link from an SMS or chat carries both: open straight on the order.
+  useEffect(() => { if (params.get('order') && params.get('phone')) void lookup(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const p = t?.parcels?.[t.parcels.length - 1];
   const steps = t ? [
     { label: 'Order placed', done: true, at: t.placed_at },

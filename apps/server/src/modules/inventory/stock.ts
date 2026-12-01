@@ -55,6 +55,19 @@ export async function reserve(tx: Tx, r: { order_item_id: string; order_id: stri
   return true;
 }
 
+// Allocate a line: reserve its units only if they are really on the shelf (backorder settings don't count here).
+// 'untracked': the variant doesn't track stock, nothing to hold. 'short': not enough free units, nothing reserved;
+// the caller decides whether that refuses the order or leaves the line unallocated.
+export async function tryReserve(tx: Tx, r: { order_item_id: string; order_id: string; variant_id: string; quantity: number }) {
+  const v = await lockVariant(tx, r.variant_id);
+  if (!v || !v.manage_inventory) return { result: 'untracked' as const, variant: v };
+  if (v.stock_on_hand - v.stock_reserved < r.quantity) return { result: 'short' as const, variant: v };
+  await tx.query(`INSERT INTO stock_reservations (order_item_id, variant_id, order_id, quantity) VALUES ($1, $2, $3, $4)
+    ON CONFLICT (order_item_id) DO NOTHING`, [r.order_item_id, r.variant_id, r.order_id, r.quantity]);
+  await tx.query('UPDATE variants SET stock_reserved = stock_reserved + $2 WHERE id = $1', [r.variant_id, r.quantity]);
+  return { result: 'reserved' as const, variant: v };
+}
+
 // Release up to `quantity` reserved units of one line (all of it when omitted): the line shipped (the units
 // leave as a sale movement instead) or the order was cancelled.
 export async function release(tx: Tx, orderItemId: string, quantity?: number) {

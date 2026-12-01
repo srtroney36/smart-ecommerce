@@ -39,14 +39,16 @@ export async function economicsFor(ctx: Ctx, tx: Q, orderIds: string[]): Promise
     const courier = moved.reduce((s, p) => s + Number(p.courier_fee), 0);
     let cogs = 0;
     let fallbackCosted = false;
-    if (o.order_type === 'ready_stock') {
+    // Shelf items cost their FIFO layers; made pieces their production cost (a mixed order has both).
+    if (o.order_type === 'ready_stock' || o.order_type === 'mixed') {
       for (const it of items.filter((i) => i.order_id === o.id && i.variant_id)) {
         const c = costing.get(it.variant_id!);
         cogs += c?.item_costs.get(it.id) ?? 0;
         if (c && c.uncosted_units > 0) fallbackCosted = true;
       }
-    } else if (o.status !== 'cancelled' || moved.length) {
-      cogs = Number(o.production_cost) + Number(o.production_freight);
+    }
+    if (o.order_type !== 'ready_stock' && (o.status !== 'cancelled' || moved.length)) {
+      cogs += Number(o.production_cost) + Number(o.production_freight);
     }
     const ret = returns.find((r) => r.order_id === o.id);
     const returnCost = ret ? Math.max(0, Number(ret.c) - Number(ret.p)) : 0;

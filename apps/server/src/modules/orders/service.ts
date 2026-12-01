@@ -9,10 +9,10 @@ import { newId } from '../../lib/ids.ts';
 import { normalizePhone } from '../../lib/phone.ts';
 import type { Actor } from '../../http.ts';
 import { applyPromo, canonicalDistrict, deliveryFee, zoneFor, zones } from '../commerce/pricing.ts';
-import { findOrCreateCustomer } from '../customers/service.ts';
-import { moveStock, release, releaseOrder, reserve } from '../inventory/stock.ts';
+import { findOrCreateCustomer, rememberOrderAddresses } from '../customers/service.ts';
+import { moveStock, release, releaseOrder, reserve, tryReserve } from '../inventory/stock.ts';
 import {
-  allRemaining, derive, guard, isProductionType, outstanding, parcelGuard, refundable, remainingToFulfil,
+  allRemaining, derive, guard, holdsStock, isProductionType, outstanding, parcelGuard, refundable, remainingToFulfil,
   type OrderAction, type OrderState, type OrderType, type ParcelAction, type ParcelRow,
 } from './state.ts';
 
@@ -79,14 +79,42 @@ export async function refresh(tx: Pick<Tx, 'query'>, id: string, emit?: Emit, ac
 
 // ---------------------------------------------------------------- creating orders
 
+export type BillingInput = { name?: string | null; phone?: string | null; address: string; area?: string | null; district: string };
+
+// A billing address as the orders table keeps it: null clears it (billed to the delivery address).
+function billingColumns(b: BillingInput | null) {
+  if (!b) return { billing_same_as_shipping: true, billing_name: null, billing_phone: null, billing_address: null, billing_area: null, billing_district: null };
+  const district = canonicalDistrict(b.district);
+  if (!district) throw badRequest('invalid_district', 'Choose the billing district');
+  if (b.address.trim().length < 3) throw badRequest('invalid_address', 'Enter the billing address');
+  const phone = b.phone ? normalizePhone(b.phone) : null;
+  if (b.phone && !phone) throw badRequest('invalid_phone', 'Enter a valid Bangladeshi mobile number for billing');
+  return { billing_same_as_shipping: false, billing_name: b.name?.trim() || null, billing_phone: phone, billing_address: b.address.trim(), billing_area: b.area?.trim() || null, billing_district: district };
+}
+const setBilling = (tx: Pick<Tx, 'query'>, id: string, b: BillingInput | null) => {
+  const c = billingColumns(b);
+  return tx.query(`UPDATE orders SET billing_same_as_shipping = $2, billing_name = $3, billing_phone = $4, billing_address = $5, billing_area = $6, billing_district = $7 WHERE id = $1`,
+    [id, c.billing_same_as_shipping, c.billing_name, c.billing_phone, c.billing_address, c.billing_area, c.billing_district]);
+};
+
+// The optional second number: a valid mobile, and not the main number again (then it's simply dropped).
+function altPhone(v: string | null | undefined, main: string | null) {
+  if (!v?.trim()) return null;
+  const p = normalizePhone(v);
+  if (!p) throw badRequest('invalid_alt_phone', 'The alternative number is not a valid Bangladeshi mobile number');
+  return p === main ? null : p;
+}
+
 export type NewOrderItem = { variant_id?: string | null; quantity: number; unit_price?: number; title?: string; variant_title?: string | null };
 export type NewOrder = {
   status: 'draft' | 'pending' | 'confirmed';
   source: OrderRow['source'];
   created_via: 'customer' | 'staff' | 'ai';
   order_type?: OrderType;
-  customer: { name: string; phone: string; email?: string | null };
+  customer: { name: string; phone: string; email?: string | null; alt_phone?: string | null };
   shipping: { address: string; area?: string | null; district: string };
+  // Where to bill, when not the delivery address (left out or null: bill the delivery address).
+  billing?: BillingInput | null;
   customer_note?: string | null;
   payment_method?: string;
   items: NewOrderItem[];
@@ -99,8 +127,6 @@ export type NewOrder = {
   replaces_order_id?: string | null;
   // Money taken up front (bKash advance on a COD order, cash at the counter).
   advance?: { amount: number; method: string; reference?: string | null } | null;
-  // Staff taking an order they know they can fill: reserve even past the stock on hand (a backorder).
-  allow_oversell?: boolean;
   // Website orders only: published products, and a blocked customer is refused.
   storefront?: boolean;
   expires_at?: Date | null;
@@ -143,14 +169,18 @@ export async function priceOrder(tx: Pick<Tx, 'query'>, input: Pick<NewOrder, 'i
   }
   discount = Math.min(discount, subtotal + shipping);
   const total = Math.round((subtotal + shipping - discount) * 100) / 100;
-  // A made-to-order product makes the whole order a pre-order unless staff said otherwise.
-  const order_type: OrderType = input.order_type ?? (lines.some((l) => l.variant?.is_made_to_order) ? 'pre_order' : lines.some((l) => !l.variant) ? 'custom' : 'ready_stock');
+  // Unless staff chose: a made-to-order product makes it a pre-order; custom pieces alone a custom order; custom
+  // pieces with ready-stock products a mixed order; otherwise ready stock.
+  const custom = lines.some((l) => !l.variant), ready = lines.some((l) => l.variant);
+  const order_type: OrderType = input.order_type
+    ?? (lines.some((l) => l.variant?.is_made_to_order) ? 'pre_order' : custom && ready ? 'mixed' : custom ? 'custom' : 'ready_stock');
   return { lines, subtotal, shipping_total: shipping, discount_total: discount, total, promotion, zone, order_type };
 }
 
 export async function createOrder(tx: Tx, input: NewOrder, actor: Actor, emit: Emit) {
   const phone = normalizePhone(input.customer.phone);
   if (!phone) throw badRequest('invalid_phone', 'Enter a valid Bangladeshi mobile number (01XXXXXXXXX)');
+  const alt = altPhone(input.customer.alt_phone, phone);
   const district = canonicalDistrict(input.shipping.district);
   if (!district) throw badRequest('invalid_district', 'Choose a district');
   if (input.shipping.address.trim().length < 3) throw badRequest('invalid_address', 'Enter the delivery address');
@@ -172,29 +202,81 @@ export async function createOrder(tx: Tx, input: NewOrder, actor: Actor, emit: E
     input.customer_note?.trim() || null, input.payment_method ?? 'cod', priced.subtotal, priced.discount_total, priced.shipping_total, priced.total,
     priced.promotion?.code ?? null, priced.promotion?.id ?? null, input.production_cost ?? 0, input.replaces_order_id ?? null,
     input.expires_at ?? null, actor.id, JSON.stringify(input.metadata ?? {})]);
+  let unallocated = 0;
   for (const [i, l] of priced.lines.entries()) {
     const itemId = newId('orderItem');
     await tx.query(`INSERT INTO order_items (id, order_id, variant_id, product_id, title, variant_title, sku, thumbnail, quantity, unit_price, compare_at_price, position)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
     [itemId, id, l.variant?.id ?? null, l.product_id, l.title, l.variant_title, l.sku, l.thumbnail, l.quantity, l.unit_price, l.compare_at_price, i]);
     // Only ready-stock lines hold stock; pre-orders and custom items are made, not taken off the shelf.
-    if (priced.order_type === 'ready_stock' && l.variant) {
-      await reserve(tx, { order_item_id: itemId, order_id: id, variant_id: l.variant.id, quantity: l.quantity, force: !!input.allow_oversell });
+    if (holdsStock(priced.order_type) && l.variant) {
+      if (!(await holdLine(tx, { order_item_id: itemId, order_id: id, variant_id: l.variant.id, quantity: l.quantity }, !!input.storefront))) unallocated++;
     }
   }
+  // An order with lines the shelf can't cover waits in "to confirm", even when staff took it as confirmed.
+  const status = unallocated && input.status === 'confirmed' ? 'pending' : input.status;
+  if (status !== input.status) await tx.query(`UPDATE orders SET status = 'pending', confirmed_at = NULL WHERE id = $1`, [id]);
   if (placed && priced.promotion) await tx.query('UPDATE promotions SET used_count = used_count + 1 WHERE id = $1', [priced.promotion.id]);
   if (input.advance && input.advance.amount > 0) {
     if (input.advance.amount > priced.total) throw badRequest('advance_too_large', 'The advance is more than the order total');
     await tx.query(`INSERT INTO order_transactions (id, order_id, kind, amount, method, reference, note, actor_id) VALUES ($1, $2, 'payment', $3, $4, $5, 'Advance', $6)`,
       [newId('transaction'), id, input.advance.amount, input.advance.method, input.advance.reference || null, actor.id]);
   }
+  if (input.billing) await setBilling(tx, id, input.billing);
+  if (alt) {
+    await tx.query('UPDATE orders SET customer_alt_phone = $2 WHERE id = $1', [id, alt]);
+    if (customerId) await tx.query('UPDATE customers SET alt_phone = COALESCE(alt_phone, $2) WHERE id = $1', [customerId, alt]);
+  }
+  if (placed) await rememberOrderAddresses(tx, id);
   if (input.replaces_order_id) await tx.query('UPDATE orders SET replaced_by_order_id = $2 WHERE id = $1', [input.replaces_order_id, id]);
   if (input.conversation_id) await tx.query(`UPDATE conversations SET customer_id = COALESCE(customer_id, $2), stage = CASE WHEN $3 THEN 'ordered' ELSE stage END,
     updated_at = now() WHERE id = $1`, [input.conversation_id, customerId, placed]);
-  await addEvent(tx, id, 'created', { status: input.status, source: input.source, via: input.created_via, total: priced.total }, actor);
+  await addEvent(tx, id, 'created', { status, source: input.source, via: input.created_via, total: priced.total, ...(unallocated ? { unallocated } : {}) }, actor);
   await refresh(tx, id);
   if (placed) emit('order.placed', { order_id: id });
   return { id, display_id: r.rows[0].display_id, total: priced.total };
+}
+
+// ---------------------------------------------------------------- stock allocation
+
+// Hold stock for a new line. Returns false when the line is left unallocated (stock short, nothing reserved).
+// Website orders (and the AI, which sells under the same rules) may only do that for products with backorder on;
+// for any other product a shortage refuses the order. Staff orders always may: they are taken knowingly.
+async function holdLine(tx: Tx, l: { order_item_id: string; order_id: string; variant_id: string; quantity: number }, storefront: boolean) {
+  const { result, variant: v } = await tryReserve(tx, l);
+  if (result !== 'short') return true;
+  if (storefront && v && !v.allow_backorder && !v.is_made_to_order) {
+    const available = Math.max(0, v.stock_on_hand - v.stock_reserved);
+    throw conflict('out_of_stock', `Only ${available} left of ${v.title}`, { variant_id: l.variant_id, available, requested: l.quantity });
+  }
+  await tx.query('UPDATE order_items SET allocated = false WHERE id = $1', [l.order_item_id]);
+  return false;
+}
+
+// Reserve stock for every unallocated line that the shelf can now cover. Returns how many lines were allocated and
+// the titles of those still short.
+async function allocateLines(tx: Tx, id: string) {
+  const lines = (await tx.query<{ id: string; variant_id: string | null; quantity: number; title: string; variant_title: string | null }>(
+    `SELECT id, variant_id, quantity, title, variant_title FROM order_items WHERE order_id = $1 AND NOT allocated ORDER BY position`, [id])).rows;
+  let allocated = 0;
+  const short: string[] = [];
+  for (const l of lines) {
+    const ok = !l.variant_id || (await tryReserve(tx, { order_item_id: l.id, order_id: id, variant_id: l.variant_id, quantity: l.quantity })).result !== 'short';
+    if (ok) { await tx.query('UPDATE order_items SET allocated = true WHERE id = $1', [l.id]); allocated++; }
+    else short.push(l.variant_title ? `${l.title} (${l.variant_title})` : l.title);
+  }
+  return { allocated, short };
+}
+
+// The "Allocate stock" action: take the stock that has come in for this order's unallocated lines.
+export async function allocateOrder(tx: Tx, id: string, actor: Actor, emit: Emit) {
+  const { row } = await loadState(tx, id);
+  if (!['draft', 'pending', 'confirmed'].includes(row.status)) throw conflict('not_open', 'Only an open order can take stock');
+  const { allocated, short } = await allocateLines(tx, id);
+  if (!allocated && short.length) throw conflict('still_short', `Still not in stock: ${short.join(', ')}`, { short });
+  if (allocated) await addEvent(tx, id, 'allocated', { lines: allocated }, actor);
+  await refresh(tx, id, emit, actor);
+  return { allocated, short };
 }
 
 // ---------------------------------------------------------------- the order's own transitions
@@ -202,10 +284,13 @@ export async function createOrder(tx: Tx, input: NewOrder, actor: Actor, emit: E
 export async function placeOrder(tx: Tx, id: string, actor: Actor, emit: Emit, opts: { confirm?: boolean } = {}) {
   const { row, state } = await loadState(tx, id);
   refuse(guard(state, 'place'));
+  // Placed and confirmed in one go only when every line has its stock; otherwise it waits in "to confirm".
+  if (opts.confirm && (await allocateLines(tx, id)).short.length) opts = { ...opts, confirm: false };
   await tx.query(`UPDATE orders SET status = $2, placed_at = now(), confirmed_at = CASE WHEN $2 = 'confirmed' THEN now() END, expires_at = NULL WHERE id = $1`,
     [id, opts.confirm ? 'confirmed' : 'pending']);
   if (row.promotion_id) await tx.query('UPDATE promotions SET used_count = used_count + 1 WHERE id = $1', [row.promotion_id]);
   if (row.conversation_id) await tx.query(`UPDATE conversations SET stage = 'ordered', substage = 'confirmed' WHERE id = $1`, [row.conversation_id]);
+  await rememberOrderAddresses(tx, id);
   await addEvent(tx, id, 'placed', {}, actor);
   await refresh(tx, id, emit, actor);
   emit('order.placed', { order_id: id });
@@ -215,6 +300,10 @@ export async function placeOrder(tx: Tx, id: string, actor: Actor, emit: Emit, o
 export async function confirmOrder(tx: Tx, id: string, actor: Actor, emit: Emit) {
   const { state } = await loadState(tx, id);
   refuse(guard(state, 'confirm'));
+  // Confirming takes the stock: allocate what can be, and refuse while anything is still not on the shelf.
+  const { allocated, short } = await allocateLines(tx, id);
+  if (allocated) await addEvent(tx, id, 'allocated', { lines: allocated }, actor);
+  if (short.length) throw conflict('unallocated', `Not in stock yet: ${short.join(', ')}. Allocate it when the stock comes in.`, { short });
   await tx.query(`UPDATE orders SET status = 'confirmed', confirmed_at = now() WHERE id = $1`, [id]);
   await addEvent(tx, id, 'confirmed', {}, actor);
   await refresh(tx, id, emit, actor);
@@ -265,7 +354,8 @@ export async function setProduction(tx: Tx, id: string, to: 'in_production' | 'r
 }
 
 export async function editContact(tx: Tx, id: string, b: { customer_name?: string; customer_phone?: string; customer_email?: string | null;
-  shipping_address?: string; shipping_area?: string | null; shipping_district?: string; customer_note?: string | null; shipping_total?: number; production_cost?: number; production_freight?: number },
+  shipping_address?: string; shipping_area?: string | null; shipping_district?: string; customer_note?: string | null; shipping_total?: number; production_cost?: number; production_freight?: number;
+  billing?: BillingInput | null; customer_alt_phone?: string | null },
 actor: Actor, emit: Emit) {
   const { row, state } = await loadState(tx, id);
   refuse(guard(state, 'edit_contact'));
@@ -281,35 +371,41 @@ actor: Actor, emit: Emit) {
   const set = (k: string, v: unknown) => { if (v !== undefined) changes[k] = v; };
   set('customer_name', b.customer_name?.trim()); set('customer_phone', phone ?? undefined); set('customer_email', b.customer_email);
   set('shipping_address', b.shipping_address?.trim()); set('shipping_area', b.shipping_area); set('shipping_district', district ?? undefined);
+  if (b.customer_alt_phone !== undefined) set('customer_alt_phone', altPhone(b.customer_alt_phone, phone ?? row.customer_phone));
   set('customer_note', b.customer_note); set('shipping_total', b.shipping_total); set('production_cost', b.production_cost); set('production_freight', b.production_freight);
+  if (b.billing !== undefined) await setBilling(tx, id, b.billing);
   const cols = Object.keys(changes);
-  if (!cols.length) return;
-  await tx.query(`UPDATE orders SET ${cols.map((c, i) => `${c} = $${i + 2}`).join(', ')} WHERE id = $1`, [id, ...cols.map((c) => changes[c])]);
+  const edited = b.billing !== undefined ? [...cols, 'billing'] : cols;
+  if (!edited.length) return;
+  if (cols.length) await tx.query(`UPDATE orders SET ${cols.map((c, i) => `${c} = $${i + 2}`).join(', ')} WHERE id = $1`, [id, ...cols.map((c) => changes[c])]);
   if (b.shipping_total !== undefined) await tx.query('UPDATE orders SET total = GREATEST(0, subtotal + shipping_total - discount_total) WHERE id = $1', [id]);
   if (phone && phone !== row.customer_phone) {
     const cid = await findOrCreateCustomer(tx, { phone, name: b.customer_name ?? row.customer_name });
     await tx.query('UPDATE orders SET customer_id = $2 WHERE id = $1', [id, cid]);
   }
-  await addEvent(tx, id, 'edited', { fields: cols }, actor);
+  await addEvent(tx, id, 'edited', { fields: edited }, actor);
   await refresh(tx, id, emit, actor);
 }
 
 // Replace the items (before confirmation, nothing packed): stock is released and promised again.
-export async function editItems(tx: Tx, id: string, items: NewOrderItem[], actor: Actor, emit: Emit, opts: { allow_oversell?: boolean } = {}) {
+export async function editItems(tx: Tx, id: string, items: NewOrderItem[], actor: Actor, emit: Emit) {
   const { row, state } = await loadState(tx, id);
   refuse(guard(state, 'edit_items'));
   await releaseOrder(tx, id);
   await tx.query('DELETE FROM order_items WHERE order_id = $1', [id]);
   const priced = await priceOrder(tx, { items, shipping: { address: row.shipping_address, district: row.shipping_district }, order_type: row.order_type,
     shipping_total: Number(row.shipping_total), discount_total: Number(row.discount_total) }, row.customer_id);
+  let unallocated = 0;
   for (const [i, l] of priced.lines.entries()) {
     const itemId = newId('orderItem');
     await tx.query(`INSERT INTO order_items (id, order_id, variant_id, product_id, title, variant_title, sku, thumbnail, quantity, unit_price, compare_at_price, position)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
     [itemId, id, l.variant?.id ?? null, l.product_id, l.title, l.variant_title, l.sku, l.thumbnail, l.quantity, l.unit_price, l.compare_at_price, i]);
-    if (row.order_type === 'ready_stock' && l.variant) await reserve(tx, { order_item_id: itemId, order_id: id, variant_id: l.variant.id, quantity: l.quantity, force: !!opts.allow_oversell });
+    if (holdsStock(row.order_type) && l.variant
+      && !(await holdLine(tx, { order_item_id: itemId, order_id: id, variant_id: l.variant.id, quantity: l.quantity }, false))) unallocated++;
   }
   await tx.query('UPDATE orders SET subtotal = $2, total = $3 WHERE id = $1', [id, priced.subtotal, priced.total]);
+  if (unallocated && row.status === 'confirmed') await tx.query(`UPDATE orders SET status = 'pending', confirmed_at = NULL WHERE id = $1`, [id]);
   await addEvent(tx, id, 'items_edited', { subtotal: priced.subtotal, total: priced.total }, actor);
   await refresh(tx, id, emit, actor);
 }
@@ -378,6 +474,7 @@ export async function createParcel(tx: Tx, ctx: Ctx, id: string, b: { lines?: { 
   await tx.query(`INSERT INTO fulfillments (id, order_id, status, courier, cod_amount, courier_fee, note, created_by) VALUES ($1, $2, 'packed', $3, $4, $5, $6, $7)`,
     [pid, id, courier, cod, fee, b.note ?? null, actor.id]);
   for (const l of lines) await tx.query('INSERT INTO fulfillment_items (fulfillment_id, order_item_id, quantity) VALUES ($1, $2, $3)', [pid, l.order_item_id, l.quantity]);
+  await tx.query('UPDATE orders SET settled_at = NULL WHERE id = $1 AND settled_at IS NOT NULL', [id]); // going out again: not settled any more
   await addEvent(tx, id, 'packed', { parcel: pid, units: lines.reduce((s, l) => s + l.quantity, 0), cod_amount: cod }, actor);
   await refresh(tx, id, emit, actor);
   return pid;
@@ -392,7 +489,7 @@ async function loadParcel(tx: Pick<Tx, 'query'>, parcelId: string) {
 
 // Units leave the shelf: the reservation turns into a sale movement (ready-stock lines only).
 async function stockOut(tx: Tx, orderType: OrderType, parcelId: string, actor: Actor) {
-  if (orderType !== 'ready_stock') return;
+  if (!holdsStock(orderType)) return;
   const items = (await tx.query<{ order_item_id: string; quantity: number; variant_id: string | null }>(
     `SELECT fi.order_item_id, fi.quantity, i.variant_id FROM fulfillment_items fi JOIN order_items i ON i.id = fi.order_item_id WHERE fi.fulfillment_id = $1`, [parcelId])).rows;
   for (const it of items) {
@@ -437,7 +534,7 @@ export async function parcelAction(tx: Tx, parcelId: string, action: ParcelActio
       break;
     case 'receive_return': {
       // The parcel is physically back: its units go back on the shelf.
-      if (row.order_type === 'ready_stock') {
+      if (holdsStock(row.order_type)) {
         const items = (await tx.query<{ order_item_id: string; quantity: number; variant_id: string | null }>(
           `SELECT fi.order_item_id, fi.quantity, i.variant_id FROM fulfillment_items fi JOIN order_items i ON i.id = fi.order_item_id WHERE fi.fulfillment_id = $1`, [parcelId])).rows;
         for (const it of items) {
@@ -448,6 +545,7 @@ export async function parcelAction(tx: Tx, parcelId: string, action: ParcelActio
         }
       }
       await tx.query(`UPDATE fulfillments SET status = 'returned', returned_at = now() WHERE id = $1`, [parcelId]);
+      if (b.then === 'resend') await tx.query('UPDATE orders SET settled_at = NULL WHERE id = $1', [id]);
       await addEvent(tx, id, 'return_received', { parcel: parcelId, then: b.then ?? 'cancel' }, actor);
       await refresh(tx, id, emit, actor);
       if ((b.then ?? 'cancel') === 'cancel') {
@@ -464,6 +562,46 @@ export async function parcelAction(tx: Tx, parcelId: string, action: ParcelActio
       break;
   }
   await refresh(tx, id, emit, actor);
+  if (action === 'deliver') await autoSettle(tx, id, actor);
+}
+
+// ---------------------------------------------------------------- settling
+
+// The parcels a settlement covers: those that finished their trip (delivered, or coming back / back with us).
+const FINISHED = ['delivered', 'returning', 'returned'];
+
+async function settleable(tx: Pick<Tx, 'query'>, id: string) {
+  const parcels = (await tx.query<{ id: string; status: string; courier_fee: number; fee_confirmed: boolean }>(
+    `SELECT id, status, courier_fee, fee_confirmed FROM fulfillments WHERE order_id = $1 AND status <> 'cancelled'`, [id])).rows;
+  return { parcels, finished: parcels.filter((p) => FINISHED.includes(p.status)), onTheRoad: parcels.some((p) => p.status === 'packed' || p.status === 'shipped') };
+}
+
+// Settle: record what the courier actually charged for each finished parcel (unchanged when not given) and close
+// the books on the order. The courier charge feeds the order's profit.
+export async function settleOrder(tx: Tx, id: string, b: { fees?: { parcel_id: string; courier_fee: number }[] }, actor: Actor, emit: Emit) {
+  const { row } = await loadState(tx, id);
+  if (row.status === 'draft' || row.status === 'pending') throw conflict('not_shipped', 'Only an order that went out with a courier can be settled');
+  const { finished, onTheRoad } = await settleable(tx, id);
+  if (!finished.length) throw conflict('not_finished', 'Settle once the parcel is delivered or coming back');
+  if (onTheRoad) throw conflict('still_on_the_road', 'A parcel of this order is still with the courier');
+  for (const f of b.fees ?? []) {
+    if (!finished.some((p) => p.id === f.parcel_id)) throw badRequest('unknown_parcel', 'That parcel is not one to settle on this order');
+    await tx.query('UPDATE fulfillments SET courier_fee = $2 WHERE id = $1', [f.parcel_id, f.courier_fee]);
+  }
+  await tx.query(`UPDATE fulfillments SET fee_confirmed = true WHERE order_id = $1 AND status = ANY($2)`, [id, FINISHED]);
+  await tx.query('UPDATE orders SET settled_at = now() WHERE id = $1', [id]);
+  const total = (await tx.query<{ s: number }>(`SELECT COALESCE(sum(courier_fee), 0)::float AS s FROM fulfillments WHERE order_id = $1 AND status = ANY($2)`, [id, FINISHED])).rows[0].s;
+  await addEvent(tx, id, 'settled', { courier_charges: total }, actor);
+  await refresh(tx, id, emit, actor);
+}
+
+// A delivered order whose every parcel's charge the courier already stated settles by itself.
+async function autoSettle(tx: Tx, id: string, actor: Actor) {
+  const { parcels, finished, onTheRoad } = await settleable(tx, id);
+  if (onTheRoad || !parcels.length || finished.length !== parcels.length) return;
+  if (!parcels.every((p) => p.status === 'delivered' && p.fee_confirmed)) return;
+  await tx.query('UPDATE orders SET settled_at = now() WHERE id = $1 AND settled_at IS NULL', [id]);
+  await addEvent(tx, id, 'settled', { courier_charges: parcels.reduce((n, p) => n + Number(p.courier_fee), 0), automatic: true }, actor);
 }
 
 // ---------------------------------------------------------------- after a delivery
@@ -501,7 +639,7 @@ export async function receiveReturn(tx: Tx, returnId: string, b: { damaged: bool
   for (const l of r.items) {
     const it = (await tx.query<{ variant_id: string | null }>('SELECT variant_id FROM order_items WHERE id = $1', [l.order_item_id])).rows[0];
     await tx.query('UPDATE order_items SET returned_quantity = returned_quantity + $2 WHERE id = $1', [l.order_item_id, l.quantity]);
-    if (row.order_type !== 'ready_stock' || !it?.variant_id) continue;
+    if (!holdsStock(row.order_type) || !it?.variant_id) continue;
     // Received first (they physically exist and their cost comes off the sale) ...
     await moveStock(tx, { variant_id: it.variant_id, delta: l.quantity, reason: 'return', ref_type: 'order_item', ref_id: l.order_item_id, actor_id: actor.id });
     // ... then written off if they arrived broken, so the loss reads as damage, not as a phantom sale.
@@ -535,7 +673,7 @@ export async function exchangeOrder(tx: Tx, id: string, b: { items: NewOrderItem
     customer: { name: row.customer_name, phone: row.customer_phone, email: row.customer_email },
     shipping: { address: row.shipping_address, area: row.shipping_area, district: row.shipping_district },
     payment_method: 'cod', items, shipping_total: b.charge_delivery === false || shopPays ? 0 : undefined,
-    customer_note: b.note ?? `Exchange for order #${row.display_id}`, replaces_order_id: id, allow_oversell: true,
+    customer_note: b.note ?? `Exchange for order #${row.display_id}`, replaces_order_id: id,
   }, actor, emit);
   await addEvent(tx, id, 'exchanged', { replacement: repl.id, replacement_display_id: repl.display_id, fault: b.fault }, actor);
   return repl;

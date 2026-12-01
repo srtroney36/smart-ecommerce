@@ -11,6 +11,7 @@ import { newId, newToken } from '../../lib/ids.ts';
 import { normalizePhone } from '../../lib/phone.ts';
 import { customerOf, parse, type CustomerPrincipal } from '../../http.ts';
 import { sendSms } from '../notifications/sms.ts';
+import { saveAddress, setDefaultAddress } from './service.ts';
 
 const SESSION_DAYS = 60;
 
@@ -207,20 +208,29 @@ export function registerCustomerAuthRoutes(app: FastifyInstance, ctx: Ctx) {
   const Address = z.object({
     label: z.string().trim().max(40).optional(), name: z.string().trim().min(1).max(100), phone: z.string().max(30),
     address: z.string().trim().min(3).max(500), area: z.string().trim().max(100).optional(), district: z.string().trim().min(2).max(60),
-    postal_code: z.string().trim().max(20).optional(), is_default: z.boolean().default(false),
+    postal_code: z.string().trim().max(20).optional(),
+    // Default for delivery / for billing (the first address is both unless said otherwise).
+    is_default: z.boolean().optional(), is_default_billing: z.boolean().optional(),
   });
   app.post('/store/me/addresses', async (req) => {
     const c = customerOf(req);
     const b = parse(Address, req.body);
-    const phone = normalizePhone(b.phone);
-    if (!phone) throw badRequest('invalid_phone', 'Enter a valid Bangladeshi mobile number');
-    const id = newId('address');
-    await db.tx(async (tx) => {
-      if (b.is_default) await tx.query('UPDATE customer_addresses SET is_default = false WHERE customer_id = $1', [c.id]);
-      await tx.query(`INSERT INTO customer_addresses (id, customer_id, label, name, phone, address, area, district, postal_code, is_default)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [id, c.id, b.label ?? null, b.name, phone, b.address, b.area ?? null, b.district, b.postal_code ?? null, b.is_default]);
-    });
-    return { id };
+    if (!normalizePhone(b.phone)) throw badRequest('invalid_phone', 'Enter a valid Bangladeshi mobile number');
+    return { id: await db.tx((tx) => saveAddress(tx, c.id, b)) };
+  });
+  app.post('/store/me/addresses/:id', async (req) => {
+    const c = customerOf(req);
+    const b = parse(Address, req.body);
+    if (!normalizePhone(b.phone)) throw badRequest('invalid_phone', 'Enter a valid Bangladeshi mobile number');
+    await db.tx((tx) => saveAddress(tx, c.id, b, (req.params as { id: string }).id));
+    return { ok: true };
+  });
+  // Make an address the default for delivery or for billing.
+  app.post('/store/me/addresses/:id/default', async (req) => {
+    const c = customerOf(req);
+    const b = parse(z.object({ for: z.enum(['shipping', 'billing']) }), req.body);
+    await db.tx((tx) => setDefaultAddress(tx, c.id, (req.params as { id: string }).id, b.for));
+    return { ok: true };
   });
   app.delete('/store/me/addresses/:id', async (req) => {
     const c = customerOf(req);

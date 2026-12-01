@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { API, store, taka } from '@/lib/api';
 
-type Me = { id: string; name: string; phone: string | null; email: string | null; addresses: { id: string; name: string; phone: string; address: string; area: string | null; district: string; is_default: boolean }[] };
+type Me = { id: string; name: string; phone: string | null; email: string | null; addresses: { id: string; name: string; phone: string; address: string; area: string | null; district: string; is_default: boolean; is_default_billing: boolean }[] };
 type O = { id: string; display_id: number; status: string; fulfillment_status: string; total: number; placed_at: string; items: { title: string; quantity: number; thumbnail: string | null }[] };
 
 export default function Account() {
@@ -66,7 +66,9 @@ function Dashboard({ token, onSignOut }: { token: string; onSignOut: () => void 
   const [me, setMe] = useState<Me | null>(null);
   const [orders, setOrders] = useState<O[]>([]);
   const [tab, setTab] = useState<'orders' | 'addresses' | 'profile'>('orders');
-  const [addr, setAddr] = useState({ name: '', phone: '', address: '', area: '', district: '', is_default: true });
+  // for_delivery / for_billing: make the new address the default (the first address is both on its own).
+  const [addr, setAddr] = useState({ name: '', phone: '', address: '', area: '', district: '', for_delivery: false, for_billing: false });
+  const makeDefault = async (id: string, kind: 'shipping' | 'billing') => { await store(`/store/me/addresses/${id}/default`, { body: { for: kind }, token }); void load(); };
   const [districts, setDistricts] = useState<string[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
   const load = async () => {
@@ -89,15 +91,30 @@ function Dashboard({ token, onSignOut }: { token: string; onSignOut: () => void 
           <span>{taka(o.total)}</span></Link>))}</div>}
       {tab === 'addresses' && <div className="mt-6 grid gap-6 md:grid-cols-2">
         <div className="space-y-3">{me.addresses.map((a) => (
-          <div key={a.id} className="rounded-2xl border border-line p-4 text-sm"><b>{a.name}</b> {a.is_default && <span className="text-xs text-mute">(default)</span>}<div>{a.phone}</div><div className="text-mute">{a.address}{a.area ? `, ${a.area}` : ''}, {a.district}</div>
-            <button className="mt-2 text-xs underline" onClick={async () => { await store(`/store/me/addresses/${a.id}`, { method: 'DELETE', token }); void load(); }}>Remove</button></div>))}</div>
-        <form className="space-y-2" onSubmit={async (e) => { e.preventDefault(); try { await store('/store/me/addresses', { body: { ...addr, area: addr.area || undefined }, token }); setAddr({ ...addr, address: '', area: '' }); void load(); } catch (x) { setMsg((x as Error).message); } }}>
+          <div key={a.id} className="rounded-2xl border border-line p-4 text-sm">
+            <div className="mb-1 flex flex-wrap gap-1.5 text-xs">
+              {a.is_default && <span className="rounded-full bg-ink px-2 py-0.5 text-white">Delivery address</span>}
+              {a.is_default_billing && <span className="rounded-full border border-ink px-2 py-0.5">Billing address</span>}
+            </div>
+            <b>{a.name}</b><div>{a.phone}</div><div className="text-mute">{a.address}{a.area ? `, ${a.area}` : ''}, {a.district}</div>
+            <div className="mt-2 flex flex-wrap gap-3 text-xs">
+              {!a.is_default && <button className="underline" onClick={() => makeDefault(a.id, 'shipping')}>Deliver here</button>}
+              {!a.is_default_billing && <button className="underline" onClick={() => makeDefault(a.id, 'billing')}>Bill here</button>}
+              <button className="text-mute underline" onClick={async () => { await store(`/store/me/addresses/${a.id}`, { method: 'DELETE', token }); void load(); }}>Remove</button>
+            </div></div>))}</div>
+        <form className="space-y-2" onSubmit={async (e) => { e.preventDefault(); try { const { for_delivery, for_billing, ...a } = addr;
+          await store('/store/me/addresses', { body: { ...a, area: a.area || undefined, is_default: for_delivery || undefined, is_default_billing: for_billing || undefined }, token });
+          setAddr({ ...addr, address: '', area: '', for_delivery: false, for_billing: false }); void load(); } catch (x) { setMsg((x as Error).message); } }}>
           <h3 className="font-medium">Add an address</h3>
           <input className="input" placeholder="Name" required value={addr.name} onChange={(e) => setAddr({ ...addr, name: e.target.value })} />
           <input className="input" placeholder="Mobile" required value={addr.phone} onChange={(e) => setAddr({ ...addr, phone: e.target.value })} />
           <textarea className="input" placeholder="Address" required value={addr.address} onChange={(e) => setAddr({ ...addr, address: e.target.value })} />
           <div className="grid grid-cols-2 gap-2"><input className="input" placeholder="Area" value={addr.area} onChange={(e) => setAddr({ ...addr, area: e.target.value })} />
             <select className="input" required value={addr.district} onChange={(e) => setAddr({ ...addr, district: e.target.value })}><option value="">District</option>{districts.map((d) => <option key={d}>{d}</option>)}</select></div>
+          {me.addresses.length > 0 && <div className="space-y-1 text-sm">
+            <label className="flex items-center gap-2"><input type="checkbox" checked={addr.for_delivery} onChange={(e) => setAddr({ ...addr, for_delivery: e.target.checked })} />Use as my delivery address</label>
+            <label className="flex items-center gap-2"><input type="checkbox" checked={addr.for_billing} onChange={(e) => setAddr({ ...addr, for_billing: e.target.checked })} />Use as my billing address</label>
+          </div>}
           {msg && <p className="text-sm text-red-600">{msg}</p>}<button className="btn-primary">Save address</button>
         </form>
       </div>}

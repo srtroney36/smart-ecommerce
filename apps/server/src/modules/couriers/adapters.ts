@@ -8,7 +8,7 @@ import type { Config } from '../../config.ts';
 
 export type CourierState = 'pending' | 'in_transit' | 'delivered' | 'returned' | 'cancelled' | 'unknown';
 export type ParcelForCourier = {
-  invoice: string; name: string; phone: string; address: string; area: string | null; district: string;
+  invoice: string; name: string; phone: string; alt_phone?: string | null; address: string; area: string | null; district: string;
   cod_amount: number; note: string; weight_kg: number; item_count: number; description: string;
 };
 export type Booked = { consignment_id: string; tracking_code: string; tracking_url: string | null; delivery_charge?: number; raw: unknown };
@@ -42,7 +42,7 @@ export const steadfast: CourierAdapter = {
     const res = await f('https://portal.packzy.com/api/v1/create_order', {
       method: 'POST',
       headers: { 'Api-Key': c.secrets.steadfastApiKey ?? '', 'Secret-Key': c.secrets.steadfastSecretKey ?? '', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ invoice: p.invoice, recipient_name: p.name, recipient_phone: p.phone,
+      body: JSON.stringify({ invoice: p.invoice, recipient_name: p.name, recipient_phone: p.phone, alternative_phone: p.alt_phone || undefined,
         recipient_address: [p.address, p.area, p.district].filter(Boolean).join(', '), cod_amount: p.cod_amount, note: p.note }),
     });
     const j = await res.json().catch(() => ({})) as { status?: number; message?: string; consignment?: Record<string, unknown> };
@@ -154,7 +154,7 @@ export const pathao: CourierAdapter = {
     const res = await f(`${pathaoBase(c)}/aladdin/api/v1/orders/`, {
       method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ store_id: Number(c.secrets.pathaoStoreId ?? 0) || undefined, merchant_order_id: p.invoice, recipient_name: p.name,
-        recipient_phone: p.phone, recipient_address: [p.address, p.area].filter(Boolean).join(', ') || p.district, recipient_city: cityId,
+        recipient_phone: p.phone, recipient_secondary_phone: p.alt_phone || undefined, recipient_address: [p.address, p.area].filter(Boolean).join(', ') || p.district, recipient_city: cityId,
         recipient_zone: zoneId, recipient_area: areaId, delivery_type: 48, item_type: 2, special_instruction: p.note, item_quantity: p.item_count,
         item_weight: Math.max(0.5, p.weight_kg), amount_to_collect: Math.round(p.cod_amount), item_description: p.description || 'E-commerce order' }),
     });

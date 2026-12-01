@@ -17,9 +17,9 @@ export async function bookParcel(ctx: Ctx, parcelId: string, courier: string, ac
   if (!s.enabled[courier]) throw conflict('courier_disabled', `${adapter.name} is switched off in Settings → Couriers`);
   if (!adapter.configured(ctx.config)) throw conflict('courier_not_configured', `${adapter.name}'s API keys are not set on the server`);
   const p = (await ctx.db.query<{ id: string; order_id: string; status: string; consignment_id: string | null; cod_amount: number | null; display_id: number;
-    customer_name: string; customer_phone: string; shipping_address: string; shipping_area: string | null; shipping_district: string; customer_note: string | null;
+    customer_name: string; customer_phone: string; customer_alt_phone: string | null; shipping_address: string; shipping_area: string | null; shipping_district: string; customer_note: string | null;
     units: number; grams: number | null; titles: string }>(
-    `SELECT f.id, f.order_id, f.status, f.consignment_id, f.cod_amount, o.display_id, o.customer_name, o.customer_phone, o.shipping_address, o.shipping_area,
+    `SELECT f.id, f.order_id, f.status, f.consignment_id, f.cod_amount, o.display_id, o.customer_name, o.customer_phone, o.customer_alt_phone, o.shipping_address, o.shipping_area,
        o.shipping_district, o.customer_note,
        (SELECT COALESCE(sum(fi.quantity), 0)::int FROM fulfillment_items fi WHERE fi.fulfillment_id = f.id) AS units,
        (SELECT sum(fi.quantity * COALESCE(v.weight_grams, 0)) FROM fulfillment_items fi JOIN order_items i ON i.id = fi.order_item_id LEFT JOIN variants v ON v.id = i.variant_id WHERE fi.fulfillment_id = f.id) AS grams,
@@ -31,7 +31,7 @@ export async function bookParcel(ctx: Ctx, parcelId: string, courier: string, ac
   let booked;
   try {
     booked = await adapter.book(ctx.config, {
-      invoice: String(p.display_id), name: p.customer_name, phone: p.customer_phone, address: p.shipping_address, area: p.shipping_area,
+      invoice: String(p.display_id), name: p.customer_name, phone: p.customer_phone, alt_phone: p.customer_alt_phone, address: p.shipping_address, area: p.shipping_area,
       district: p.shipping_district, cod_amount: Number(p.cod_amount ?? 0), note: [s.pickup_note, p.customer_note].filter(Boolean).join(' | ').slice(0, 250),
       weight_kg: Math.max(0.5, Number(p.grams ?? 0) / 1000), item_count: p.units, description: p.titles.slice(0, 200),
     }, ctx.fetch);
@@ -43,8 +43,10 @@ export async function bookParcel(ctx: Ctx, parcelId: string, courier: string, ac
   const rate = s.rates[courier];
   const fee = booked.delivery_charge ?? (rate ? (p.shipping_district.toLowerCase() === 'dhaka' ? rate.inside_dhaka : rate.outside_dhaka) : 0);
   await runOrderTx(ctx, async (tx, emit) => {
+    // fee_confirmed: the courier stated its charge, so the order can settle on its own once delivered.
     await tx.query(`UPDATE fulfillments SET courier = $2, consignment_id = $3, tracking_code = $4, tracking_url = $5, courier_fee = $6, courier_state = 'pending',
-      booked_at = now(), issue = NULL, last_synced_at = now() WHERE id = $1`, [parcelId, courier, booked.consignment_id, booked.tracking_code, booked.tracking_url, fee]);
+      booked_at = now(), issue = NULL, last_synced_at = now(), fee_confirmed = $7 WHERE id = $1`,
+    [parcelId, courier, booked.consignment_id, booked.tracking_code, booked.tracking_url, fee, booked.delivery_charge !== undefined]);
     await tx.query('INSERT INTO order_events (order_id, kind, data, actor_id, actor_name) VALUES ($1, $2, $3, $4, $5)',
       [p.order_id, 'courier_booked', JSON.stringify({ parcel: parcelId, courier, consignment_id: booked.consignment_id, tracking_code: booked.tracking_code }), actor.id, actor.name]);
     emit('order.updated', { order_id: p.order_id });

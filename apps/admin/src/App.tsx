@@ -4,10 +4,10 @@ import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { Badge, Button, clsx, ErrorNote, Field, Input, Spinner } from './components/ui.tsx';
 import { api, post } from './lib/api.ts';
 import { MeProvider, allows, useMe, type Me } from './lib/auth.tsx';
+import { CrumbProvider, TopBar } from './components/TopBar.tsx';
 import { useLiveUpdates } from './lib/live.ts';
 import { Dashboard } from './pages/Dashboard.tsx';
-import { Processing } from './pages/orders/Processing.tsx';
-import { OrderList } from './pages/orders/OrderList.tsx';
+import { Orders } from './pages/orders/Orders.tsx';
 import { OrderDetail } from './pages/orders/OrderDetail.tsx';
 import { NewOrder } from './pages/orders/NewOrder.tsx';
 import { Inbox } from './pages/inbox/Inbox.tsx';
@@ -58,9 +58,11 @@ export function App() {
     root.setProperty('--admin-secondary', toRgbChannels(t.secondary_color, '21 21 23'));
     root.setProperty('--admin-secondary-fg', toRgbChannels(t.secondary_text_color, '255 255 255'));
   }, [pub.data]);
-  if (me.isLoading) return <Spinner className="pt-40" />;
+  // Only the first check shows the spinner. A background refetch (tab focus, reconnect) of a signed-out session
+  // flips the query back to pending, and swapping in the spinner then would unmount the sign-in form and lose what was typed.
+  if (!me.isFetched) return <Spinner className="pt-40" />;
   if (!me.data) return <SignIn />;
-  return <MeProvider me={me.data}><Shell /></MeProvider>;
+  return <MeProvider me={me.data}><CrumbProvider><Shell /></CrumbProvider></MeProvider>;
 }
 
 function SignIn() {
@@ -117,8 +119,8 @@ function Shell() {
   const full = loc.pathname.startsWith('/inbox');
   return (
     <div className="flex min-h-screen bg-canvas">
-      <aside className={clsx('no-print fixed inset-y-0 left-0 z-40 flex w-56 shrink-0 flex-col border-r border-[#2A2B2F] bg-[#151517] text-white transition-transform md:static md:translate-x-0', open ? 'translate-x-0' : '-translate-x-full')}>
-        <div className="flex h-14 items-center gap-2.5 border-b border-[#2A2B2F] px-4">
+      <aside className={clsx('no-print fixed inset-y-0 left-0 z-40 flex w-56 shrink-0 flex-col border-r border-[#2A2B2F] bg-[#151517] text-white transition-transform md:sticky md:top-0 md:h-screen md:translate-x-0', open ? 'translate-x-0' : '-translate-x-full')}>
+        <div className="flex h-11 items-center gap-2.5 border-b border-[#2A2B2F] px-4">
           <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-brand-lime text-sm font-extrabold text-brand-limeFg">S</div>
           <span className="font-semibold tracking-tight text-white">Store admin</span>
         </div>
@@ -152,17 +154,14 @@ function Shell() {
         </div>
       </aside>
       {open && <div className="fixed inset-0 z-30 bg-black/50 md:hidden" onClick={() => setOpen(false)} />}
-      <main className="min-w-0 flex-1">
-        <div className="no-print flex h-14 items-center gap-2.5 border-b border-[#2A2B2F] bg-[#151517] px-4 text-white md:hidden">
-          <button onClick={() => setOpen(true)} className="rounded p-1.5 text-zinc-200 hover:bg-white/10" aria-label="Menu">☰</button>
-          <div className="flex h-6 w-6 items-center justify-center rounded-md bg-brand-lime text-xs font-extrabold text-brand-limeFg">S</div>
-          <span className="text-sm font-semibold">Store admin</span>
-        </div>
-        <div className={clsx(full ? '' : 'mx-auto max-w-7xl p-4 md:p-6')}>
+      <main className="flex min-w-0 flex-1 flex-col">
+        <TopBar onMenu={() => setOpen(true)} />
+        <div className={clsx('flex-1', full ? '' : 'p-4 md:px-6 md:py-5')}>
           <Routes>
             <Route path="/" element={<Dashboard />} />
-            <Route path="/orders" element={guard('orders:read', <Processing />)} />
-            <Route path="/orders/all" element={guard('orders:read', <OrderList />)} />
+            <Route path="/orders" element={guard('orders:read', <Orders />)} />
+            {/* The old "All orders" page is the Orders page's All tab now. */}
+            <Route path="/orders/all" element={<Navigate to={`/orders${loc.search}`} replace />} />
             <Route path="/orders/new" element={guard('orders:write', <NewOrder />)} />
             <Route path="/orders/:id" element={guard('orders:read', <OrderDetail />)} />
             <Route path="/inbox" element={guard('inbox:read', <Inbox />)} />
