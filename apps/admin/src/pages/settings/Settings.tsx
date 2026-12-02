@@ -37,7 +37,7 @@ const SECTIONS: { key: string; title: string; perm?: string; fields?: F[]; rende
   { key: 'zones', title: 'Delivery charges', render: () => <Zones /> },
   { key: 'orders', title: 'Orders', fields: [
     { path: 'auto_confirm_website', label: 'Website orders skip "to confirm"', kind: 'bool', hint: 'Most shops call the customer first, so this is off by default.' },
-    { path: 'packaging_cost_per_order', label: 'Packaging cost per parcel (৳)', kind: 'number', hint: 'Counted in each order\'s profit' },
+    { path: 'packaging_cost_per_order', label: 'Packaging cost per parcel (৳)', kind: 'number', hint: 'An estimate shown in each order\'s own profit. Reports count the packaging you actually buy (Accounting → Packaging)' },
   ] },
   { key: 'couriers', title: 'Couriers', render: () => <Couriers /> },
   { key: 'notifications', title: 'Notifications', fields: [

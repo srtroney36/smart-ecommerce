@@ -4,6 +4,8 @@
 import type { Ctx } from '../../context.ts';
 import type { Tx } from '../../db/pool.ts';
 import { shopDay } from '../../lib/time.ts';
+import { EXPENSE_CATEGORIES, INCOME_CATEGORIES } from '../accounting/categories.ts';
+import { costVariants } from '../inventory/costing.ts';
 import { economicsFor } from '../orders/economics.ts';
 
 type Q = Pick<Tx, 'query'>;
@@ -17,6 +19,11 @@ async function ordersIn(db: Q, range: Range) {
      WHERE deleted_at IS NULL AND status <> 'draft' AND placed_at >= $1 AND placed_at < $2`, [range.from, range.to])).rows;
 }
 
+// One definition of profit for the whole system (Reports, the home dashboard and Accounting):
+//   revenue − cost of goods − courier charges − returns − stock written off (+ stock a count found)  = gross profit
+//   gross profit − what the business spent running (the cash book's expenses) + other income ± courier corrections = net profit
+// Packaging counts once, as what was actually bought (cash book). The per-parcel packaging setting is only an estimate
+// inside each order's own profit, so it is reported here for information and not deducted again.
 export async function profitReport(ctx: Ctx, db: Q, range: Range) {
   const orders = await ordersIn(db, range);
   const econ = await economicsFor(ctx, db, orders.map((o) => o.id));
@@ -24,19 +31,28 @@ export async function profitReport(ctx: Ctx, db: Q, range: Range) {
   for (const e of econ.values()) {
     revenue += e.revenue; cogs += e.cost_of_goods; courier += e.courier_cost; returns += e.return_cost; packaging += e.packaging_cost; delivery += e.delivery_charged;
   }
-  const gross = revenue - cogs - courier - returns - packaging;
-  // Expenses from the cash book in the same days (marketing, salaries, rent ...), and write-offs at cost.
+  // Stock that was damaged, lost or counted short in the period, at what it cost.
+  const stockIds = (await db.query<{ id: string }>('SELECT id FROM variants WHERE manage_inventory AND deleted_at IS NULL')).rows.map((r) => r.id);
+  let writeOffs = 0;
+  for (const c of (await costVariants(db, stockIds)).values()) for (const w of c.write_offs) if (w.at >= range.from && w.at < range.to) writeOffs += w.cost;
+  // Stock a count found that nobody had recorded: worth what it cost, once.
+  const found = (await db.query<{ v: number }>(`SELECT COALESCE(sum(quantity * landed_unit_cost), 0) AS v FROM stock_batches WHERE source = 'found' AND received_at >= $1 AND received_at < $2`, [range.from, range.to])).rows[0].v;
+  const gross = revenue - cogs - courier - returns - writeOffs + Number(found);
   const expenses = (await db.query<{ category: string; amount: number }>(`SELECT category, sum(amount) AS amount FROM ledger_entries
-    WHERE entry_date BETWEEN $1 AND $2 AND category IN ('marketing', 'packaging', 'salary', 'contractor', 'rent_utilities', 'other_expense') GROUP BY category`, [range.fromDay, range.toDay])).rows;
-  const otherIncome = (await db.query<{ v: number }>(`SELECT COALESCE(sum(amount), 0) AS v FROM ledger_entries WHERE entry_date BETWEEN $1 AND $2 AND category = 'other_income'`, [range.fromDay, range.toDay])).rows[0].v;
+    WHERE entry_date BETWEEN $1 AND $2 AND category = ANY($3) GROUP BY category ORDER BY amount DESC`, [range.fromDay, range.toDay, EXPENSE_CATEGORIES])).rows;
+  const otherIncome = (await db.query<{ v: number }>(`SELECT COALESCE(sum(amount), 0) AS v FROM ledger_entries WHERE entry_date BETWEEN $1 AND $2 AND category = ANY($3)`,
+    [range.fromDay, range.toDay, INCOME_CATEGORIES])).rows[0].v;
+  const courierAdj = (await db.query<{ v: number }>('SELECT COALESCE(sum(amount), 0) AS v FROM courier_adjustments WHERE adj_date BETWEEN $1 AND $2', [range.fromDay, range.toDay])).rows[0].v;
   const opex = expenses.reduce((s, e) => s + Number(e.amount), 0);
   return {
     orders: orders.length,
-    revenue: r2(revenue), cost_of_goods: r2(cogs), courier_cost: r2(courier), return_cost: r2(returns), packaging_cost: r2(packaging),
+    revenue: r2(revenue), cost_of_goods: r2(cogs), courier_cost: r2(courier), return_cost: r2(returns), stock_write_offs: r2(writeOffs), stock_found: r2(found),
+    packaging_estimate: r2(packaging),
     delivery_charged: r2(delivery), delivery_margin: r2(delivery - courier),
     gross_profit: r2(gross), gross_margin: revenue > 0 ? Math.round((gross / revenue) * 1000) / 10 : null,
     expenses: expenses.map((e) => ({ category: e.category, amount: Number(e.amount) })), operating_expenses: r2(opex), other_income: Number(otherIncome),
-    net_profit: r2(gross - opex + Number(otherIncome)),
+    courier_adjustments: r2(courierAdj),
+    net_profit: r2(gross - opex + Number(otherIncome) + Number(courierAdj)),
   };
 }
 

@@ -25,7 +25,7 @@ notifications, the AI agent and live updates to open admin tabs (Server-Sent Eve
 | `orders` | The state machine (`state.ts`), every action (`service.ts`), the processing queue, economics. |
 | `payments`, `couriers`, `notifications` | Gateways, Steadfast / RedX / Pathao, email / SMS / Telegram. |
 | `content`, `media` | Homepage builder, blog, pages, reviews; uploads (disk or S3). |
-| `accounting`, `insights` | Cash book, partners, assets, marketing spend; profit and sales reports. |
+| `accounting`, `insights` | Accounts and the cash book, courier payouts, payroll, supplier advances, partners, assets, marketing spend, opening balances; profit and sales reports. See *The books* below. |
 | `inbox`, `ai` | Channels, the gateway, webhooks, the website chat; the agent, its tools, prompt, guards and modes. |
 
 ## Where things came from, and what was merged
@@ -69,6 +69,32 @@ Changed:
 | Gemini / Ollama only | Claude by default (prompt cached, refusal fallback), or any OpenAI-compatible API, with a fallback provider |
 | Multi-tenant (row-level security, plans, billing) | One shop per deployment, as Buno was. The inbox and agent are per shop |
 | Inbox customers separate from order customers (SQLite per business) | One `customers` table: a chat links to the customer as soon as a phone number is known |
+
+## The books
+
+Accounting is its own cash book. It reads orders and stock one way, read-only, and never writes to them.
+
+- **Money is where it really is.** `accounts` (cash in hand, bank, bKash, ...). Every cash-book row (`ledger_entries`) moves one
+  account. Balances are SUMs, never stored. Cash is **not** inferred from orders: it moves only when someone records money
+  moving. A transfer between accounts is two rows and is neither income nor expense.
+- **Couriers hold the COD until they pay out.** What a courier owes us = its opening balance + delivered parcels since the books
+  started (COD collected − its fee; a returned parcel costs just its fee) − payouts + corrections. A payout lands in an account
+  and carries the consignment list from the courier's statement; matching that list shows what it should have been and which
+  delivered parcels are still waiting. "Match the app balance" writes any gap down as a visible correction (it reaches profit).
+- **Profit has one definition** (`insights/report.ts`, used by Reports, the home dashboard and Accounting): revenue − cost of
+  goods − courier charges − returns − stock written off (+ stock found), minus the cash book's expenses (marketing, packaging
+  bought, salaries, rent, other, cash-count shortages), plus other income and courier corrections. Packaging counts once, as
+  what was bought; the per-parcel packaging setting is only an estimate inside each order's own profit.
+- **Net worth** = accounts + what couriers hold + stock at FIFO cost + advances held by suppliers + fixed assets owned. The
+  Overview's **books check** compares how much net worth grew (beyond opening position and partner capital) with the profit
+  report since the books started: a gap means money that moved but was not recorded.
+- **Starting at any point.** Setup takes a start date, an opening balance per account and per courier; opening stock and
+  "owned from the start" assets move no cash. Rough figures are fine; "Count your money" corrects an account and the
+  difference is kept as a visible adjustment.
+- **Paying for stock.** An advance or deposit to a supplier is an asset (`supplier_advance`), not an expense. A restock may use
+  up to that supplier's advance balance (`stock_batches.advance_applied`); only the rest is paid from an account.
+- **Payroll.** Employees have a monthly salary; paying writes a `salary` row tagged with the person and the month it is for, so
+  "who is still owed" is a SUM.
 
 ## Rules the code keeps
 

@@ -7,6 +7,7 @@ import { badRequest, conflict, notFound } from '../../lib/errors.ts';
 import { newId } from '../../lib/ids.ts';
 import { shopDay } from '../../lib/time.ts';
 import { actorOf, parse, qBool, qInt, requireStaff } from '../../http.ts';
+import { advanceBalance, resolveAccount } from '../accounting/books.ts';
 import { costVariants } from './costing.ts';
 import { moveStock, receiveBatch } from './stock.ts';
 
@@ -16,6 +17,10 @@ const Restock = z.object({
   supplier_id: z.string().nullable().optional(), note: z.string().max(500).nullable().optional(),
   // Paid now from the business's cash: also writes the cash-book row (inventory purchase), linked to the batch.
   paid: z.boolean().default(true),
+  // Where the cash came from (default: the default account), and how much of an advance already paid to this supplier
+  // this restock uses up (the rest is paid now).
+  account_id: z.string().nullable().optional(),
+  advance_applied: z.number().min(0).max(1e9).default(0),
   // Also make this the variant's fallback cost price.
   update_cost_price: z.boolean().default(true),
 });
@@ -79,13 +84,23 @@ export function registerInventoryRoutes(app: FastifyInstance, ctx: Ctx) {
       const at = b.received_at ?? new Date();
       let ledgerId: string | null = null;
       const total = Math.round((b.unit_cost * b.quantity + b.freight_total) * 100) / 100;
-      if (b.paid && total > 0) {
+      // An advance already paid to the supplier covers part of the cost; only the rest leaves an account now.
+      const applied = b.advance_applied;
+      if (applied > 0) {
+        if (!b.supplier_id) throw badRequest('supplier_required', 'Choose the supplier whose advance this uses');
+        if (applied > total + 0.005) throw badRequest('advance_too_big', 'The advance used is more than this restock costs');
+        if (applied > (await advanceBalance(tx, b.supplier_id)) + 0.005) throw conflict('advance_exceeded', 'That supplier has not been paid that much in advance');
+      }
+      const cash = Math.round((total - applied) * 100) / 100;
+      if (b.paid && cash > 0) {
         ledgerId = newId('ledger');
-        await tx.query(`INSERT INTO ledger_entries (id, entry_date, direction, category, amount, description, source_type, created_by) VALUES ($1, $2, 'out', 'inventory_purchase', $3, $4, 'restock', $5)`,
-          [ledgerId, shopDay(at), total, `Restock: ${b.quantity} × ${v.title}${supplier ? ` from ${supplier.name}` : ''}`, actor.id]);
+        const account = await resolveAccount(tx, b.account_id);
+        await tx.query(`INSERT INTO ledger_entries (id, entry_date, direction, category, amount, description, account_id, supplier_id, source_type, created_by) VALUES ($1, $2, 'out', 'inventory_purchase', $3, $4, $5, $6, 'restock', $7)`,
+          [ledgerId, shopDay(at), cash, `Restock: ${b.quantity} × ${v.title}${supplier ? ` from ${supplier.name}` : ''}${applied > 0 ? ` (after ৳${applied} advance)` : ''}`, account, b.supplier_id ?? null, actor.id]);
       }
       const batch = await receiveBatch(tx, { variant_id: b.variant_id, quantity: b.quantity, unit_cost: b.unit_cost, freight_total: b.freight_total, received_at: at,
         source: 'restock', supplier_id: b.supplier_id ?? null, supplier_name: supplier?.name ?? null, note: b.note, actor_id: actor.id, ledger_entry_id: ledgerId });
+      if (applied > 0) await tx.query('UPDATE stock_batches SET advance_applied = $2 WHERE id = $1', [batch.id, applied]);
       if (ledgerId) await tx.query('UPDATE ledger_entries SET source_id = $2 WHERE id = $1', [ledgerId, batch.id]);
       if (b.update_cost_price) await tx.query('UPDATE variants SET cost_price = $2 WHERE id = $1', [b.variant_id, Math.round(batch.landed_unit_cost * 100) / 100]);
       return batch;

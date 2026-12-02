@@ -22,7 +22,7 @@ export function Insights() {
   const q = useQuery({ queryKey: ['insights', range], queryFn: () => api<Report>('/admin/insights/sales', { query: range }) });
   return (
     <>
-      <PageHeader title="Reports" subtitle="Real profit: after cost of goods, courier charges, returns and packaging." actions={<>
+      <PageHeader title="Reports" subtitle="Real profit: after cost of goods, courier charges, returns and what the business spends." actions={<>
         <Input type="date" className="w-40" value={range.from} onChange={(e) => setRange({ ...range, from: e.target.value })} aria-label="From" />
         <Input type="date" className="w-40" value={range.to} onChange={(e) => setRange({ ...range, to: e.target.value })} aria-label="To" /></>} />
       {!q.data ? <Spinner /> : (

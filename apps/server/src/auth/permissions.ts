@@ -24,7 +24,7 @@ export const RESOURCES: ResourceDef[] = [
   { key: 'customers', label: 'Customers', group: 'customers', actions: STD },
   { key: 'promotions', label: 'Promotions', group: 'marketing', actions: STD },
   { key: 'content', label: 'Homepage, blog, pages, reviews', group: 'content', actions: STD },
-  { key: 'accounting', label: 'Cash book, partners, assets, marketing spend', group: 'finance', actions: STD },
+  { key: 'accounting', label: 'Accounts, cash book, courier payouts, payroll, partners, assets, marketing', group: 'finance', actions: STD },
   { key: 'insights', label: 'Reports and profit', group: 'finance', actions: ['read'] },
   { key: 'settings', label: 'Store settings and integrations', group: 'settings', actions: ['read', 'write', 'manage', 'reset'] },
   { key: 'team', label: 'Team members and roles', group: 'team', actions: ['read', 'manage'] },
