@@ -11,6 +11,7 @@ import { AppError } from './lib/errors.ts';
 import { registerStaffRoutes, staffFromRequest } from './auth/staff.ts';
 import { customerFromRequest, registerCustomerAuthRoutes } from './modules/customers/auth.ts';
 import { registerCatalogRoutes } from './modules/catalog/routes.ts';
+import { registerCustomItemRoutes } from './modules/catalog/custom.ts';
 import { registerInventoryRoutes } from './modules/inventory/routes.ts';
 import { registerCustomerRoutes } from './modules/customers/routes.ts';
 import { registerCommerceRoutes } from './modules/commerce/routes.ts';
@@ -114,6 +115,7 @@ export async function buildApp(ctx: Ctx, opts: { logger?: boolean; startBackgrou
   registerSettingsRoutes(app, ctx);
   registerMediaRoutes(app, ctx);
   registerCatalogRoutes(app, ctx);
+  registerCustomItemRoutes(app, ctx);
   registerInventoryRoutes(app, ctx);
   registerCustomerRoutes(app, ctx);
   registerCommerceRoutes(app, ctx);

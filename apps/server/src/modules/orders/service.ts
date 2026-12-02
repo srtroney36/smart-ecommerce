@@ -9,6 +9,7 @@ import { newId } from '../../lib/ids.ts';
 import { normalizePhone } from '../../lib/phone.ts';
 import type { Actor } from '../../http.ts';
 import { applyPromo, canonicalDistrict, deliveryFee, zoneFor, zones } from '../commerce/pricing.ts';
+import { customItemFor } from '../catalog/custom.ts';
 import { findOrCreateCustomer, rememberOrderAddresses } from '../customers/service.ts';
 import { moveStock, release, releaseOrder, reserve, tryReserve } from '../inventory/stock.ts';
 import {
@@ -185,6 +186,18 @@ export async function priceOrder(tx: Pick<Tx, 'query'>, input: Pick<NewOrder, 'i
   return { lines, subtotal, shipping_total: shipping, discount_total: discount, total, promotion, zone, order_type };
 }
 
+// One order line written. A custom one (no product) is matched to its piece in the custom log (added there when it's
+// new), and shows the piece's photo.
+type PricedLine = Awaited<ReturnType<typeof priceOrder>>['lines'][number];
+async function insertLine(tx: Tx, orderId: string, l: PricedLine, position: number, actorId: string | null) {
+  const itemId = newId('orderItem');
+  const custom = l.variant ? null : await customItemFor(tx, l.title, l.unit_price, actorId);
+  await tx.query(`INSERT INTO order_items (id, order_id, variant_id, product_id, title, variant_title, sku, thumbnail, quantity, unit_price, compare_at_price, position, custom_item_id)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+  [itemId, orderId, l.variant?.id ?? null, l.product_id, l.title, l.variant_title, l.sku, l.thumbnail ?? custom?.image_url ?? null, l.quantity, l.unit_price, l.compare_at_price, position, custom?.id ?? null]);
+  return itemId;
+}
+
 export async function createOrder(tx: Tx, input: NewOrder, actor: Actor, emit: Emit) {
   const phone = normalizePhone(input.customer.phone);
   if (!phone) throw badRequest('invalid_phone', 'Enter a valid Bangladeshi mobile number (01XXXXXXXXX)');
@@ -213,10 +226,7 @@ export async function createOrder(tx: Tx, input: NewOrder, actor: Actor, emit: E
     input.expires_at ?? null, actor.id, JSON.stringify(input.metadata ?? {})]);
   let unallocated = 0;
   for (const [i, l] of priced.lines.entries()) {
-    const itemId = newId('orderItem');
-    await tx.query(`INSERT INTO order_items (id, order_id, variant_id, product_id, title, variant_title, sku, thumbnail, quantity, unit_price, compare_at_price, position)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-    [itemId, id, l.variant?.id ?? null, l.product_id, l.title, l.variant_title, l.sku, l.thumbnail, l.quantity, l.unit_price, l.compare_at_price, i]);
+    const itemId = await insertLine(tx, id, l, i, actor.id);
     // Only ready-stock lines hold stock; pre-orders and custom items are made, not taken off the shelf.
     if (holdsStock(priced.order_type) && l.variant) {
       if (!(await holdLine(tx, { order_item_id: itemId, order_id: id, variant_id: l.variant.id, quantity: l.quantity }, !!input.storefront))) unallocated++;
@@ -388,10 +398,7 @@ async function replaceLines(tx: Tx, id: string, row: OrderRow, lines: Awaited<Re
   await tx.query('DELETE FROM order_items WHERE order_id = $1', [id]);
   let unallocated = 0;
   for (const [i, l] of lines.entries()) {
-    const itemId = newId('orderItem');
-    await tx.query(`INSERT INTO order_items (id, order_id, variant_id, product_id, title, variant_title, sku, thumbnail, quantity, unit_price, compare_at_price, position)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-    [itemId, id, l.variant?.id ?? null, l.product_id, l.title, l.variant_title, l.sku, l.thumbnail, l.quantity, l.unit_price, l.compare_at_price, i]);
+    const itemId = await insertLine(tx, id, l, i, null);
     if (keep[i]) await tx.query('UPDATE order_items SET replaces_item_id = $2 WHERE id = $1', [itemId, keep[i]]);
     if (holdsStock(kind) && l.variant
       && !(await holdLine(tx, { order_item_id: itemId, order_id: id, variant_id: l.variant.id, quantity: l.quantity }, false))) unallocated++;
@@ -414,10 +421,7 @@ async function correctLines(tx: Tx, id: string, row: OrderRow, lines: Awaited<Re
   await tx.query('DELETE FROM fulfillment_items WHERE fulfillment_id IN (SELECT id FROM fulfillments WHERE order_id = $1)', [id]);
   await tx.query('DELETE FROM order_items WHERE order_id = $1', [id]);
   for (const [i, l] of lines.entries()) {
-    const itemId = newId('orderItem');
-    await tx.query(`INSERT INTO order_items (id, order_id, variant_id, product_id, title, variant_title, sku, thumbnail, quantity, unit_price, compare_at_price, position)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-    [itemId, id, l.variant?.id ?? null, l.product_id, l.title, l.variant_title, l.sku, l.thumbnail, l.quantity, l.unit_price, l.compare_at_price, i]);
+    const itemId = await insertLine(tx, id, l, i, actor.id);
     await tx.query('INSERT INTO fulfillment_items (fulfillment_id, order_item_id, quantity) VALUES ($1, $2, $3)', [parcel.id, itemId, l.quantity]);
     if (shelf && l.variant) await moveStock(tx, { variant_id: l.variant.id, delta: -l.quantity, reason: 'sale', ref_type: 'order_item', ref_id: itemId, note: 'Order corrected', actor_id: actor.id });
   }

@@ -14,8 +14,9 @@ export function useAllTabs(): [boolean, (v: boolean) => void] {
   return [all, setAll];
 }
 
-export function TabStrip({ tabs, value, onChange, all, onAll, what = 'stages' }: {
-  tabs: Tab[]; value: string; onChange: (v: string) => void; all: boolean; onAll: (v: boolean) => void; what?: string;
+export function TabStrip({ tabs, value, onChange, all = true, onAll, what = 'stages' }: {
+  // Without onAll every tab shows, empty or not (no button).
+  tabs: Tab[]; value: string; onChange: (v: string) => void; all?: boolean; onAll?: (v: boolean) => void; what?: string;
 }) {
   const row = useRef<HTMLDivElement>(null);
   const [edge, setEdge] = useState({ left: false, right: false });
@@ -54,7 +55,7 @@ export function TabStrip({ tabs, value, onChange, all, onAll, what = 'stages' }:
         {edge.right && <Arrow side="right" onClick={() => scroll(1)} />}
       </div>
       {/* Says what it does: "2 hidden" (tabs with no orders, tucked away) shows them; "Hide empty" tucks them away again. */}
-      {empty.length > 0 && (
+      {empty.length > 0 && onAll && (
         <button type="button" onClick={() => onAll(!all)}
           aria-label={all ? `Hide empty ${what}` : `Show ${empty.length} hidden ${what}`}
           title={all ? `Hide the ${what} with no orders: ${empty.map((t) => t.label).join(', ')}`

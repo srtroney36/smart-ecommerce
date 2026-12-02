@@ -6,6 +6,7 @@ import { Gallery } from '@/components/Gallery';
 import { ProductBuy } from '@/components/ProductBuy';
 import { ProductCard } from '@/components/ProductCard';
 import { ReviewForm } from '@/components/ReviewForm';
+import { VariantImageProvider } from '@/components/VariantImage';
 import { getSettings, maybe, priceRange, store, type Product } from '@/lib/api';
 
 type P = { params: Promise<{ handle: string }> };
@@ -37,7 +38,7 @@ export default async function ProductPage({ params }: P) {
     <div className="content-container py-8">
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd).replace(/</g, '\\u003c') }} />
       <nav className="mb-6 text-xs text-mute"><Link href="/">Home</Link> / {p.categories[0] ? <><Link href={`/categories/${p.categories[0].handle}`}>{p.categories[0].name}</Link> / </> : null}<span className="text-ink">{p.title}</span></nav>
-      <div className="grid gap-10 lg:grid-cols-2">
+      <VariantImageProvider><div className="grid gap-10 lg:grid-cols-2">
         <Gallery images={p.images.length ? p.images.map((i) => i.url) : p.thumbnail ? [p.thumbnail] : []} title={p.title} />
         <div>
           {p.brand && <Link href={`/brands/${p.brand.handle}`} className="text-xs uppercase tracking-widest text-mute">{p.brand.name}</Link>}
@@ -47,7 +48,7 @@ export default async function ProductPage({ params }: P) {
           <ProductBuy product={p} phone={settings.store.order_phone || settings.store.hotline} whatsapp={settings.store.whatsapp} />
           {p.description && <div className="prose-store mt-8 border-t border-line pt-6"><ReactMarkdown remarkPlugins={[remarkGfm]}>{p.description}</ReactMarkdown></div>}
         </div>
-      </div>
+      </div></VariantImageProvider>
 
       <section id="reviews" className="mt-16 grid gap-8 border-t border-line pt-10 lg:grid-cols-[1fr_2fr]">
         <div>

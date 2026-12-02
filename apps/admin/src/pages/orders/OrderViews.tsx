@@ -2,6 +2,7 @@
 // grid of cards. Both show the same things in the same order: who, what, where it stands, how much.
 import { createContext, useContext, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { FitGrid } from '../../components/FitGrid.tsx';
 import { channelOf } from '../../components/status.tsx';
 import { clsx } from '../../components/ui.tsx';
 import { ago, dateTime, label, taka, waited } from '../../lib/format.ts';
@@ -507,7 +508,8 @@ const COLS: Record<CardCols, string> = { 3: 'lg:grid-cols-3', 4: 'lg:grid-cols-3
 export function OrderCards(p: ViewProps & { cols?: CardCols }) {
   const nav = useNavigate();
   return (
-    <div className={clsx('grid grid-cols-1 gap-3 sm:grid-cols-2', COLS[p.cols ?? 4])}>
+    // Narrower cards (more columns): their contents drawn a little smaller, so they stay short.
+    <FitGrid className={clsx('grid grid-cols-1 gap-3 sm:grid-cols-2', COLS[p.cols ?? 4])}>
       {p.orders.map((o) => {
         const sel = p.selected.has(o.id);
         const action = p.action?.(o);
@@ -539,6 +541,6 @@ export function OrderCards(p: ViewProps & { cols?: CardCols }) {
           </div>
         );
       })}
-    </div>
+    </FitGrid>
   );
 }

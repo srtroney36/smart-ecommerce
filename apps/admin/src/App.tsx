@@ -15,9 +15,7 @@ import { OrderDetail } from './pages/orders/OrderDetail.tsx';
 import { NewOrder } from './pages/orders/NewOrder.tsx';
 import { Inbox } from './pages/inbox/Inbox.tsx';
 import { AiPage } from './pages/ai/AiPage.tsx';
-import { ProductList } from './pages/products/ProductList.tsx';
-import { ProductEdit } from './pages/products/ProductEdit.tsx';
-import { Taxonomy } from './pages/products/Taxonomy.tsx';
+import { Products } from './pages/products/Products.tsx';
 import { Inventory } from './pages/inventory/Inventory.tsx';
 import { Customers, CustomerDetail } from './pages/Customers.tsx';
 import { Promotions } from './pages/Promotions.tsx';
@@ -120,7 +118,7 @@ function Shell() {
   const nav = NAV.filter((n) => can(n.perm));
   const guard = (perm: string, el: ReactNode) => (can(perm) ? el : <Navigate to="/" />);
   // Full-height pages lay themselves out (their own scrolling parts): the inbox, and the orders list.
-  const full = loc.pathname.startsWith('/inbox') || loc.pathname === '/orders';
+  const full = loc.pathname.startsWith('/inbox') || loc.pathname === '/orders' || loc.pathname.startsWith('/products');
   const newOrder = useNewOrder();
   const [panel, setPanel] = useState(true);
   // N, anywhere outside a text field: a new order.
@@ -157,9 +155,9 @@ function Shell() {
             <Route path="/inbox" element={guard('inbox:read', <Inbox />)} />
             <Route path="/inbox/:id" element={guard('inbox:read', <Inbox />)} />
             <Route path="/ai" element={guard('ai:read', <AiPage />)} />
-            <Route path="/products" element={guard('products:read', <ProductList />)} />
-            <Route path="/products/taxonomy" element={guard('products:read', <Taxonomy />)} />
-            <Route path="/products/:id" element={guard('products:read', <ProductEdit />)} />
+            {/* A product opens in its window over the list: /products/new, /products/:id (and /products/taxonomy, the organisers). */}
+            <Route path="/products" element={guard('products:read', <Products />)} />
+            <Route path="/products/:id" element={guard('products:read', <Products />)} />
             <Route path="/inventory" element={guard('inventory:read', <Inventory />)} />
             <Route path="/customers" element={guard('customers:read', <Customers />)} />
             <Route path="/customers/:id" element={guard('customers:read', <CustomerDetail />)} />

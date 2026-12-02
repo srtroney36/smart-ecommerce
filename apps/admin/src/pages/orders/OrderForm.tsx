@@ -80,7 +80,8 @@ export function OrderForm({ draft, setDraft, submitLabel, onSubmit, busy, error,
           {locked && <p className="flex items-start gap-2 rounded-lg bg-slate-100 px-3 py-2 text-xs text-ink-soft"><LockIcon />{itemsLock}</p>}
           {correction && !locked && <p className="rounded-lg bg-sky-50 px-3 py-2 text-xs text-sky-900"><b>Delivered:</b> changing the items here corrects the order to what was really sent. The stock
             moves to match (what's listed now goes back on the shelf, what you put instead comes off it), and payments stay as recorded. For goods coming back, use <b>Return or exchange</b>.</p>}
-          {!locked && <ProductPicker onPick={(v) => set({ items: [...d.items, { variant_id: v.variant_id, title: v.title, variant_title: v.variant_title, quantity: 1, unit_price: v.price, available: v.available, thumbnail: v.thumbnail }] })} />}
+          {!locked && <ProductPicker onPick={(v) => set({ items: [...d.items, { variant_id: v.variant_id, title: v.title, variant_title: v.variant_title, quantity: 1, unit_price: v.price, available: v.available, thumbnail: v.thumbnail }] })}
+            onPickCustom={(c) => set({ items: [...d.items, { variant_id: null, title: c.title, variant_title: null, quantity: 1, unit_price: c.price, available: null, thumbnail: c.image_url }] })} />}
           {!d.items.length && !split && <p className="rounded-lg border border-dashed border-line px-3 py-6 text-center text-sm text-ink-mute">Search a product above, or add a custom item.</p>}
           {d.items.map((i, k) => (
             <div key={k} className={clsx('flex items-center gap-2.5 rounded-lg border border-line bg-slate-50/40', split ? 'p-1.5' : 'flex-wrap p-2')}>

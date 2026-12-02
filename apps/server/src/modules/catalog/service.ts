@@ -3,7 +3,8 @@
 import type { Tx } from '../../db/pool.ts';
 import { badRequest, notFound } from '../../lib/errors.ts';
 import { newId, slugify } from '../../lib/ids.ts';
-import { receiveBatch } from '../inventory/stock.ts';
+import { moveStock, receiveBatch } from '../inventory/stock.ts';
+import { settleCodes } from './codes.ts';
 import type { ProductInput } from './schemas.ts';
 
 type Q = Pick<Tx, 'query'>;
@@ -106,8 +107,11 @@ function checkVariantOptions(options: ProductInput['options'], variants: Product
   }
 }
 
-async function writeVariants(tx: Tx, productId: string, variants: ProductInput['variants'], actorId: string | null, isCreate: boolean) {
+async function writeVariants(tx: Tx, productId: string, title: string, options: { title: string }[], input: ProductInput['variants'], actorId: string | null, isCreate: boolean) {
   const existing = new Set((await tx.query<{ id: string }>('SELECT id FROM variants WHERE product_id = $1 AND deleted_at IS NULL', [productId])).rows.map((r) => r.id));
+  // SKUs (made where blank) and barcodes checked first; those kept are cleared, so two variants can swap codes.
+  const variants = await settleCodes(tx, productId, title, options, input);
+  await tx.query('UPDATE variants SET sku = NULL, barcode = NULL WHERE product_id = $1 AND id = ANY($2)', [productId, variants.map((v) => v.id).filter(Boolean)]);
   const kept = new Set<string>();
   for (const [i, v] of variants.entries()) {
     const fields = [v.title, v.sku || null, v.barcode || null, JSON.stringify(v.options), v.price, v.compare_at_price ?? null, v.cost_price,
@@ -134,6 +138,11 @@ async function writeVariants(tx: Tx, productId: string, variants: ProductInput['
       // Stock still reserved for open orders: keep the variant so those orders can ship.
       const held = await tx.query<{ n: number }>('SELECT COALESCE(sum(quantity), 0)::int AS n FROM stock_reservations WHERE variant_id = $1', [id]);
       if (held.rows[0].n > 0) throw badRequest('variant_reserved', 'A variant you removed is reserved for open orders; cancel or ship those first');
+      // Units still on its shelf are written off with it, so the stock books say where they went.
+      const v = (await tx.query<{ stock_on_hand: number; manage_inventory: boolean; title: string }>('SELECT stock_on_hand, manage_inventory, title FROM variants WHERE id = $1', [id])).rows[0];
+      if (v.manage_inventory && v.stock_on_hand !== 0) {
+        await moveStock(tx, { variant_id: id, delta: -v.stock_on_hand, reason: 'adjustment', ref_type: 'variant_removed', ref_id: id, note: `Variant ${v.title} removed from the product`, actor_id: actorId });
+      }
       await tx.query('UPDATE variants SET deleted_at = now() WHERE id = $1', [id]);
     }
   }
@@ -153,7 +162,7 @@ export async function createProduct(tx: Tx, input: ProductInput, actorId: string
   await setImages(tx, id, input.images);
   await setOptions(tx, id, input.options);
   await setCategories(tx, id, input.category_ids);
-  await writeVariants(tx, id, input.variants, actorId, true);
+  await writeVariants(tx, id, input.title, input.options, input.variants, actorId, true);
   return id;
 }
 
@@ -161,7 +170,7 @@ const SIMPLE_COLUMNS = ['title', 'subtitle', 'description', 'status', 'thumbnail
   'model_number', 'is_made_to_order', 'is_featured', 'seo_title', 'seo_description'] as const;
 
 export async function updateProduct(tx: Tx, id: string, patch: Partial<ProductInput>, actorId: string | null) {
-  const cur = (await tx.query<{ id: string }>('SELECT id FROM products WHERE id = $1 AND deleted_at IS NULL FOR UPDATE', [id])).rows[0];
+  const cur = (await tx.query<{ id: string; title: string }>('SELECT id, title FROM products WHERE id = $1 AND deleted_at IS NULL FOR UPDATE', [id])).rows[0];
   if (!cur) throw notFound('No such product');
   const sets: string[] = [];
   const vals: unknown[] = [id];
@@ -180,13 +189,13 @@ export async function updateProduct(tx: Tx, id: string, patch: Partial<ProductIn
   if (patch.variants) {
     const options = patch.options ?? (await tx.query<{ title: string; values: string[] }>('SELECT title, values FROM product_options WHERE product_id = $1 ORDER BY position', [id])).rows;
     checkVariantOptions(options, patch.variants);
-    await writeVariants(tx, id, patch.variants, actorId, false);
+    await writeVariants(tx, id, patch.title ?? cur.title, options, patch.variants, actorId, false);
   }
 }
 
 export type ProductListQuery = {
   q?: string; status?: string; category?: string; collection?: string; brand?: string; ids?: string[];
-  in_stock?: boolean; featured?: boolean; min_price?: number; max_price?: number;
+  in_stock?: boolean; featured?: boolean; min_price?: number; max_price?: number; stock?: 'low' | 'out';
   sort?: 'newest' | 'price_asc' | 'price_desc' | 'title' | 'featured'; limit: number; offset: number;
 };
 
@@ -202,6 +211,11 @@ export async function listProducts(db: Q, f: ProductListQuery) {
   if (f.brand) add('p.brand_id IN (SELECT id FROM brands WHERE handle = $? OR id = $?)', f.brand);
   if (f.ids?.length) add('p.id = ANY($?)', f.ids);
   if (f.featured) where.push('p.is_featured');
+  // Stock: low (a tracked variant at or under its alert level), out (nothing of it can be sold).
+  if (f.stock === 'low') where.push(`NOT p.is_made_to_order AND EXISTS (SELECT 1 FROM variants v WHERE v.product_id = p.id AND v.deleted_at IS NULL
+    AND v.manage_inventory AND NOT v.allow_backorder AND v.stock_on_hand - v.stock_reserved <= v.low_stock_threshold)`);
+  if (f.stock === 'out') where.push(`NOT p.is_made_to_order AND NOT EXISTS (SELECT 1 FROM variants v WHERE v.product_id = p.id AND v.deleted_at IS NULL
+    AND (NOT v.manage_inventory OR v.allow_backorder OR v.stock_on_hand - v.stock_reserved > 0))`);
   if (f.in_stock) where.push(`(p.is_made_to_order OR EXISTS (SELECT 1 FROM variants v WHERE v.product_id = p.id AND v.deleted_at IS NULL
     AND (NOT v.manage_inventory OR v.allow_backorder OR v.stock_on_hand - v.stock_reserved > 0)))`);
   const minPrice = '(SELECT min(v.price) FROM variants v WHERE v.product_id = p.id AND v.deleted_at IS NULL)';

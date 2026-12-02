@@ -39,3 +39,16 @@ export async function upload(files: FileList | File[], folder = 'general'): Prom
   for (const f of Array.from(files)) fd.append('file', f);
   return (await api<{ files: { id: string; url: string }[] }>(`/admin/media?folder=${folder}`, { method: 'POST', body: fd })).files;
 }
+
+// A file from the API (a CSV export): saved under the name the server gives it.
+export async function download(path: string, fallbackName: string) {
+  const res = await fetch(`${BASE}${path}`, { credentials: 'include' });
+  if (!res.ok) throw new ApiError(res.status, 'error', `Download failed (HTTP ${res.status})`);
+  const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? fallbackName;
+  const url = URL.createObjectURL(await res.blob());
+  const a = Object.assign(document.createElement('a'), { href: url, download: name });
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}

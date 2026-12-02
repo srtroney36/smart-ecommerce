@@ -10,7 +10,7 @@ export const ID_PREFIXES = {
   order: 'ord', orderItem: 'oitem', fulfillment: 'ful', transaction: 'txn', paymentSession: 'pay', return: 'ret',
   flag: 'flag', batch: 'batch', movement: 'smv', supplier: 'sup', staff: 'usr', role: 'role', media: 'med',
   section: 'hsec', slide: 'hsld', post: 'post', blogCategory: 'bcat', page: 'page', review: 'rev',
-  ledger: 'led', partner: 'prt', asset: 'fxa', marketing: 'mkt', conversation: 'conv', draft: 'drft',
+  ledger: 'led', partner: 'prt', asset: 'fxa', marketing: 'mkt', conversation: 'conv', draft: 'drft', customItem: 'custom',
 } as const;
 export type IdKind = keyof typeof ID_PREFIXES;
 

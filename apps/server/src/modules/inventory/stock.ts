@@ -107,3 +107,14 @@ export async function receiveBatch(tx: Tx, b: {
   await moveStock(tx, { variant_id: b.variant_id, delta: b.quantity, reason: source, ref_type: 'batch', ref_id: id, note: b.note, actor_id: b.actor_id, at });
   return { id, landed_unit_cost: landed };
 }
+
+// The shelf counted (or a stock number given in an import): what's there now. More than the books say: the extra
+// units get a cost layer at unit_cost (found); fewer: the missing ones are written off as a count. Returns the change.
+export async function countStock(tx: Tx, variantId: string, counted: number, o: { unit_cost: number; note?: string | null; actor_id?: string | null }) {
+  const v = (await tx.query<{ stock_on_hand: number; manage_inventory: boolean }>('SELECT stock_on_hand, manage_inventory FROM variants WHERE id = $1 FOR UPDATE', [variantId])).rows[0];
+  if (!v?.manage_inventory) return 0;
+  const delta = counted - v.stock_on_hand;
+  if (delta > 0) await receiveBatch(tx, { variant_id: variantId, quantity: delta, unit_cost: o.unit_cost, source: 'found', note: o.note ?? 'Found in a stock count', actor_id: o.actor_id ?? null });
+  else if (delta < 0) await moveStock(tx, { variant_id: variantId, delta, reason: 'count', ref_type: 'manual', note: o.note ?? 'Stock count', actor_id: o.actor_id ?? null });
+  return delta;
+}

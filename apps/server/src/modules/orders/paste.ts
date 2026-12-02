@@ -94,7 +94,9 @@ function matchProduct(text: string, vs: Variant[]): { v: Variant; score: number 
   const raw = text.toLowerCase();
   let best: { v: Variant; score: number; vscore: number } | null = null;
   for (const v of vs) {
-    if (v.sku && v.sku.length >= 3 && new RegExp(`(?<![\\p{L}\\p{N}])${escape(v.sku.toLowerCase())}(?![\\p{L}\\p{N}])`, 'u').test(raw)) {
+    // A SKU names it only when it reads as a code (a digit or a dash in it, like TBV-RED-M): one that's a plain word
+    // (LAMP, made from a one-word title) would catch "Bamboo Lamp"; its title is matched below anyway.
+    if (v.sku && v.sku.length >= 3 && /[\d-]/.test(v.sku) && new RegExp(`(?<![\\p{L}\\p{N}])${escape(v.sku.toLowerCase())}(?![\\p{L}\\p{N}])`, 'u').test(raw)) {
       return { v, score: 1 };
     }
     const tw = words(v.product_title).filter((w) => !STOP.has(w));
