@@ -40,7 +40,7 @@ export function Inbox() {
   const counts = useQuery({ queryKey: ['inbox-counts'], queryFn: () => api<Record<string, number>>('/admin/inbox/counts') });
   const list = useQuery({ queryKey: ['inbox', view, channel, q], queryFn: () => api<{ conversations: ConvRow[] }>('/admin/inbox/conversations', { query: { view, channel, q, limit: 100 } }) });
   return (
-    <div className="flex h-[calc(100vh-44px)]">
+    <div className="flex h-full">
       <div className={clsx('flex w-full flex-col border-r border-line bg-white md:w-80 md:shrink-0', id && 'max-md:hidden')}>
         <div className="space-y-2 border-b border-line p-3">
           <div className="flex items-center justify-between"><h1 className="font-semibold">Inbox</h1><Link to="/ai" className="text-xs text-brand">AI settings ›</Link></div>

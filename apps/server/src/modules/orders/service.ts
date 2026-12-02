@@ -39,7 +39,7 @@ export type OrderRow = {
   payment_method: string; on_hold: boolean; total: number; subtotal: number; shipping_total: number; discount_total: number;
   customer_id: string | null; customer_name: string; customer_phone: string; customer_email: string | null;
   shipping_address: string; shipping_area: string | null; shipping_district: string; source: string; created_via: string;
-  promotion_id: string | null; conversation_id: string | null; payment_status: string; fulfillment_status: string;
+  promotion_id: string | null; conversation_id: string | null; payment_status: string; fulfillment_status: string; kept_amount: number;
 };
 
 // Load (and lock) an order with everything the state machine needs.
@@ -55,7 +55,7 @@ export async function loadState(tx: Pick<Tx, 'query'>, id: string, lock = true):
     row,
     state: {
       status: row.status, order_type: row.order_type, production_status: row.production_status, payment_method: row.payment_method,
-      on_hold: row.on_hold, total: Number(row.total), items,
+      on_hold: row.on_hold, total: Number(row.total), items, kept_amount: Number(row.kept_amount ?? 0),
       parcels: parcels.map((p) => ({ ...p, items: pitems.filter((x) => x.fulfillment_id === p.id) })), txns,
     },
   };
@@ -125,6 +125,7 @@ export type NewOrder = {
   production_cost?: number;
   conversation_id?: string | null;
   replaces_order_id?: string | null;
+  delivery_timing?: DeliveryTiming | null; delivery_date?: string | null;
   // Money taken up front (bKash advance on a COD order, cash at the counter).
   advance?: { amount: number; method: string; reference?: string | null } | null;
   // Website orders only: published products, and a blocked customer is refused.
@@ -223,6 +224,10 @@ export async function createOrder(tx: Tx, input: NewOrder, actor: Actor, emit: E
       [newId('transaction'), id, input.advance.amount, input.advance.method, input.advance.reference || null, actor.id]);
   }
   if (input.billing) await setBilling(tx, id, input.billing);
+  if (input.delivery_timing) {
+    const c = timingColumns(input.delivery_timing, input.delivery_date);
+    await tx.query('UPDATE orders SET delivery_timing = $2, delivery_date = $3 WHERE id = $1', [id, c.delivery_timing, c.delivery_date]);
+  }
   if (alt) {
     await tx.query('UPDATE orders SET customer_alt_phone = $2 WHERE id = $1', [id, alt]);
     if (customerId) await tx.query('UPDATE customers SET alt_phone = COALESCE(alt_phone, $2) WHERE id = $1', [customerId, alt]);
@@ -311,7 +316,7 @@ export async function confirmOrder(tx: Tx, id: string, actor: Actor, emit: Emit)
 }
 
 // Cancelling an order that holds money needs the refund recorded with it, or a promise to refund later.
-export async function cancelOrder(tx: Tx, id: string, input: { reason?: string | null; refund_amount?: number; refund_method?: string; refund_later?: boolean }, actor: Actor, emit: Emit) {
+export async function cancelOrder(tx: Tx, id: string, input: { reason?: string | null; refund_amount?: number; refund_method?: string; refund_later?: boolean; flag_note?: string | null }, actor: Actor, emit: Emit) {
   const { state } = await loadState(tx, id);
   refuse(guard(state, 'cancel'));
   const held = refundable(state);
@@ -322,7 +327,9 @@ export async function cancelOrder(tx: Tx, id: string, input: { reason?: string |
   await releaseOrder(tx, id);
   await tx.query(`UPDATE fulfillments SET status = 'cancelled', cancelled_at = now() WHERE order_id = $1 AND status = 'packed'`, [id]);
   await tx.query(`UPDATE orders SET status = 'cancelled', cancelled_at = now(), cancel_reason = $2, on_hold = false, expires_at = NULL WHERE id = $1`, [id, input.reason ?? null]);
-  await tx.query(`UPDATE order_flags SET status = 'resolved', resolved_at = now(), resolved_by = $2, resolution_note = 'Order cancelled' WHERE order_id = $1 AND status = 'open'`, [id, actor.id]);
+  // Its open flags end with it (logged, so Issues → Resolved says how).
+  const flags = (await tx.query<{ id: string }>(`SELECT id FROM order_flags WHERE order_id = $1 AND status = 'open'`, [id])).rows;
+  for (const f of flags) await resolveFlag(tx, f.id, true, input.flag_note ?? `Cancelled${input.reason?.trim() ? `: ${input.reason.trim()}` : ''}`, actor, emit);
   await addEvent(tx, id, 'cancelled', { reason: input.reason ?? null, refund }, actor);
   await refresh(tx, id, emit, actor);
   emit('order.cancelled', { order_id: id });
@@ -337,6 +344,7 @@ export async function completeOrder(tx: Tx, id: string, actor: Actor, emit: Emit
 }
 
 export async function setHold(tx: Tx, id: string, hold: boolean, reason: string | null, actor: Actor, emit: Emit) {
+  if (hold && !reason?.trim()) throw badRequest('reason_required', 'Say why it\'s on hold');
   const { state } = await loadState(tx, id);
   refuse(guard(state, hold ? 'hold' : 'release_hold'));
   await tx.query('UPDATE orders SET on_hold = $2, hold_reason = $3 WHERE id = $1', [id, hold, hold ? reason : null]);
@@ -387,26 +395,181 @@ actor: Actor, emit: Emit) {
   await refresh(tx, id, emit, actor);
 }
 
-// Replace the items (before confirmation, nothing packed): stock is released and promised again.
-export async function editItems(tx: Tx, id: string, items: NewOrderItem[], actor: Actor, emit: Emit) {
-  const { row, state } = await loadState(tx, id);
-  refuse(guard(state, 'edit_items'));
+// Put new lines in place of the old ones: the old stock goes back, the new lines take theirs (as the kind says), and a
+// confirmed order with a line the shelf can't cover goes back to "to confirm".
+async function replaceLines(tx: Tx, id: string, row: OrderRow, lines: Awaited<ReturnType<typeof priceOrder>>['lines'], kind: OrderType) {
   await releaseOrder(tx, id);
   await tx.query('DELETE FROM order_items WHERE order_id = $1', [id]);
-  const priced = await priceOrder(tx, { items, shipping: { address: row.shipping_address, district: row.shipping_district }, order_type: row.order_type,
-    shipping_total: Number(row.shipping_total), discount_total: Number(row.discount_total) }, row.customer_id);
   let unallocated = 0;
-  for (const [i, l] of priced.lines.entries()) {
+  for (const [i, l] of lines.entries()) {
     const itemId = newId('orderItem');
     await tx.query(`INSERT INTO order_items (id, order_id, variant_id, product_id, title, variant_title, sku, thumbnail, quantity, unit_price, compare_at_price, position)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
     [itemId, id, l.variant?.id ?? null, l.product_id, l.title, l.variant_title, l.sku, l.thumbnail, l.quantity, l.unit_price, l.compare_at_price, i]);
-    if (holdsStock(row.order_type) && l.variant
+    if (holdsStock(kind) && l.variant
       && !(await holdLine(tx, { order_item_id: itemId, order_id: id, variant_id: l.variant.id, quantity: l.quantity }, false))) unallocated++;
   }
-  await tx.query('UPDATE orders SET subtotal = $2, total = $3 WHERE id = $1', [id, priced.subtotal, priced.total]);
   if (unallocated && row.status === 'confirmed') await tx.query(`UPDATE orders SET status = 'pending', confirmed_at = NULL WHERE id = $1`, [id]);
+  return unallocated;
+}
+
+// Replace the items (until it's packed): stock is released and promised again.
+export async function editItems(tx: Tx, id: string, items: NewOrderItem[], actor: Actor, emit: Emit) {
+  const { row, state } = await loadState(tx, id);
+  refuse(guard(state, 'edit_items'));
+  const priced = await priceOrder(tx, { items, shipping: { address: row.shipping_address, district: row.shipping_district }, order_type: row.order_type,
+    shipping_total: Number(row.shipping_total), discount_total: Number(row.discount_total) }, row.customer_id);
+  await replaceLines(tx, id, row, priced.lines, row.order_type);
+  await tx.query('UPDATE orders SET subtotal = $2, total = $3 WHERE id = $1', [id, priced.subtotal, priced.total]);
   await addEvent(tx, id, 'items_edited', { subtotal: priced.subtotal, total: priced.total }, actor);
+  await refresh(tx, id, emit, actor);
+}
+
+// A delivered order's items, corrected: the lines recorded as sold go back on the shelf (they never left), the corrected
+// lines leave it (they did), and the corrected lines ride in the delivered parcel, delivered.
+async function correctLines(tx: Tx, id: string, row: OrderRow, lines: Awaited<ReturnType<typeof priceOrder>>['lines'], actor: Actor) {
+  const shelf = holdsStock(row.order_type);
+  const old = (await tx.query<{ id: string; variant_id: string | null; quantity: number }>('SELECT id, variant_id, quantity FROM order_items WHERE order_id = $1', [id])).rows;
+  const parcel = (await tx.query<{ id: string }>(`SELECT id FROM fulfillments WHERE order_id = $1 AND status = 'delivered' ORDER BY delivered_at DESC NULLS LAST LIMIT 1`, [id])).rows[0];
+  if (shelf) {
+    for (const l of old) {
+      if (l.variant_id) await moveStock(tx, { variant_id: l.variant_id, delta: l.quantity, reason: 'sale_reversed', ref_type: 'order_item', ref_id: l.id, note: 'Order corrected', actor_id: actor.id });
+    }
+  }
+  await tx.query('DELETE FROM fulfillment_items WHERE fulfillment_id IN (SELECT id FROM fulfillments WHERE order_id = $1)', [id]);
+  await tx.query('DELETE FROM order_items WHERE order_id = $1', [id]);
+  for (const [i, l] of lines.entries()) {
+    const itemId = newId('orderItem');
+    await tx.query(`INSERT INTO order_items (id, order_id, variant_id, product_id, title, variant_title, sku, thumbnail, quantity, unit_price, compare_at_price, position)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+    [itemId, id, l.variant?.id ?? null, l.product_id, l.title, l.variant_title, l.sku, l.thumbnail, l.quantity, l.unit_price, l.compare_at_price, i]);
+    await tx.query('INSERT INTO fulfillment_items (fulfillment_id, order_item_id, quantity) VALUES ($1, $2, $3)', [parcel.id, itemId, l.quantity]);
+    if (shelf && l.variant) await moveStock(tx, { variant_id: l.variant.id, delta: -l.quantity, reason: 'sale', ref_type: 'order_item', ref_id: itemId, note: 'Order corrected', actor_id: actor.id });
+  }
+}
+
+// What a set of items makes, when staff haven't chosen: a made-to-order product, a pre-order; custom pieces alone, a
+// custom order; custom pieces with products, mixed; otherwise ready stock. (As priceOrder decides it.)
+async function kindOfItems(tx: Pick<Tx, 'query'>, items: NewOrderItem[]): Promise<OrderType> {
+  const ids = items.map((i) => i.variant_id).filter((v): v is string => !!v);
+  const made = ids.length ? (await tx.query<{ m: boolean | null }>(
+    'SELECT bool_or(p.is_made_to_order) AS m FROM variants v JOIN products p ON p.id = v.product_id WHERE v.id = ANY($1)', [ids])).rows[0]?.m : false;
+  const custom = items.some((i) => !i.variant_id), ready = ids.length > 0;
+  return made ? 'pre_order' : custom && ready ? 'mixed' : custom ? 'custom' : 'ready_stock';
+}
+
+export type OrderUpdate = {
+  source?: string;
+  order_type?: OrderType | null; // left out or null: what the items make
+  customer: { name: string; phone: string; email?: string | null; alt_phone?: string | null };
+  shipping: { address: string; area?: string | null; district: string };
+  billing?: BillingInput | null; // null: billed to the delivery address; left out: unchanged
+  customer_note?: string | null;
+  items: NewOrderItem[];
+  shipping_total?: number; // left out: the district's zone charge
+  discount_total?: number; // left out: unchanged
+  delivery_timing?: DeliveryTiming | null; delivery_date?: string | null; // left out: unchanged
+};
+
+// Edit an order as a whole (the Edit order window): what's sent is the order as it should be, and only what actually
+// changed is written and logged, in one timeline entry. Items, the kind and the charges move the total, so they're open
+// until the order is packed (unpack it to change them after), and again once it's delivered, as a correction (we
+// entered the wrong item: the stock moves to match what was really sent; payments stay as recorded). The customer,
+// addresses, note and channel stay editable on any order but a cancelled one. Returns the changed fields.
+export async function updateOrder(tx: Tx, id: string, b: OrderUpdate, actor: Actor, emit: Emit) {
+  const { row, state } = await loadState(tx, id);
+  refuse(guard(state, 'edit_contact'));
+  const was = row as OrderRow & Record<string, unknown>;
+  const phone = normalizePhone(b.customer.phone);
+  if (!phone) throw badRequest('invalid_phone', 'Enter a valid Bangladeshi mobile number (01XXXXXXXXX)');
+  const district = canonicalDistrict(b.shipping.district);
+  if (!district) throw badRequest('invalid_district', 'Choose a district');
+  if (b.shipping.address.trim().length < 3) throw badRequest('invalid_address', 'Enter the delivery address');
+  if (!b.customer.name.trim()) throw badRequest('invalid_name', 'Enter the customer\'s name');
+
+  // ---- the customer, the addresses, the note, the channel
+  const want: Record<string, unknown> = {
+    customer_name: b.customer.name.trim(), customer_phone: phone, customer_alt_phone: altPhone(b.customer.alt_phone, phone),
+    shipping_address: b.shipping.address.trim(), shipping_area: b.shipping.area?.trim() || null, shipping_district: district,
+    customer_note: b.customer_note?.trim() || null,
+  };
+  if (b.customer.email !== undefined) want.customer_email = b.customer.email?.trim().toLowerCase() || null;
+  if (b.source !== undefined) want.source = b.source;
+  if (b.delivery_timing !== undefined) Object.assign(want, timingColumns(b.delivery_timing, b.delivery_date));
+  const fields = Object.keys(want).filter((k) => (was[k] ?? null) !== want[k]);
+  let billingChanged = false;
+  if (b.billing !== undefined) {
+    const next = billingColumns(b.billing) as Record<string, unknown>;
+    billingChanged = Object.keys(next).some((k) => (was[k] ?? null) !== next[k]);
+  }
+
+  // ---- the items, the kind and the money
+  const current = (await tx.query<{ variant_id: string | null; title: string; variant_title: string | null; quantity: number; unit_price: number }>(
+    'SELECT variant_id, title, variant_title, quantity, unit_price FROM order_items WHERE order_id = $1 ORDER BY position', [id])).rows;
+  const line = (l: { variant_id?: string | null; title?: string; quantity: number; unit_price?: number }) =>
+    JSON.stringify([l.variant_id ?? null, l.variant_id ? null : (l.title ?? '').trim(), l.quantity, l.unit_price === undefined ? null : Number(l.unit_price)]);
+  const itemsChanged = current.length !== b.items.length || current.some((l, i) => line(l) !== line(b.items[i]));
+  const kind = b.order_type ?? await kindOfItems(tx, b.items);
+  const relined = itemsChanged || kind !== row.order_type;
+  const priced = relined ? await priceOrder(tx, { items: b.items, shipping: { address: b.shipping.address, district }, order_type: kind }, row.customer_id) : null;
+  const subtotal = priced ? priced.subtotal : Number(row.subtotal);
+  const qty = priced ? priced.lines.reduce((s, l) => s + l.quantity, 0) : current.reduce((s, l) => s + l.quantity, 0);
+  const shipping = b.shipping_total ?? deliveryFee(zoneFor(await zones(tx), district), qty, subtotal);
+  const discount = Math.min(b.discount_total ?? Number(row.discount_total), subtotal + shipping);
+  const total = Math.round((subtotal + shipping - discount) * 100) / 100;
+  const money: string[] = [];
+  if (itemsChanged) money.push('items');
+  if (kind !== row.order_type) money.push('order_type');
+  if (shipping !== Number(row.shipping_total)) money.push('shipping_total');
+  if (discount !== Number(row.discount_total)) money.push('discount_total');
+  // Before it's packed: a plain edit. Delivered: a correction (not the kind: what was made or taken stays as it was).
+  const correcting = money.length > 0 && !!guard(state, 'edit_items');
+  if (correcting) {
+    refuse(guard(state, 'correct_items'));
+    if (kind !== row.order_type) throw conflict('items_locked', 'The kind can\'t change once it\'s delivered');
+    const open = (await tx.query('SELECT 1 FROM order_returns WHERE order_id = $1 AND status = \'requested\' LIMIT 1', [id])).rows[0];
+    if (open) throw conflict('items_locked', 'A return is open on this order: finish it first');
+  }
+
+  const edited = [...fields, ...(billingChanged ? ['billing'] : []), ...money];
+  if (!edited.length) return edited;
+
+  if (fields.length) await tx.query(`UPDATE orders SET ${fields.map((c, i) => `${c} = $${i + 2}`).join(', ')} WHERE id = $1`, [id, ...fields.map((c) => want[c])]);
+  if (billingChanged) await setBilling(tx, id, b.billing!);
+  if (priced && correcting) await correctLines(tx, id, row, priced.lines, actor);
+  else if (priced) {
+    await replaceLines(tx, id, row, priced.lines, kind);
+    // No longer made to order: nothing to produce.
+    await tx.query('UPDATE orders SET order_type = $2, production_status = CASE WHEN $3 THEN production_status END WHERE id = $1', [id, kind, isProductionType(kind)]);
+  }
+  if (money.length) await tx.query('UPDATE orders SET subtotal = $2, shipping_total = $3, discount_total = $4, total = $5 WHERE id = $1', [id, subtotal, shipping, discount, total]);
+  // A new number is a different customer (found or made); their address book starts from this order.
+  if (phone !== row.customer_phone) {
+    const cid = await findOrCreateCustomer(tx, { phone, name: want.customer_name as string });
+    await tx.query('UPDATE orders SET customer_id = $2 WHERE id = $1', [id, cid]);
+    if (row.status !== 'draft') await rememberOrderAddresses(tx, id);
+  }
+  await addEvent(tx, id, 'edited', { fields: edited, ...(total !== Number(row.total) ? { total_from: Number(row.total), total_to: total } : {}) }, actor);
+  await refresh(tx, id, emit, actor);
+  return edited;
+}
+
+// ---------------------------------------------------------------- when they want it
+
+export type DeliveryTiming = 'early' | 'later' | 'on_date';
+// When the customer wants it delivered: early, later (optionally not before a day), on a set day, or as usual (null).
+function timingColumns(timing: DeliveryTiming | null | undefined, date: string | null | undefined) {
+  if (!timing) return { delivery_timing: null, delivery_date: null };
+  if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw badRequest('invalid_date', 'Choose a day');
+  if (timing === 'on_date' && !date) throw badRequest('date_required', 'Choose the day to deliver');
+  return { delivery_timing: timing, delivery_date: timing === 'early' ? null : date || null };
+}
+export async function setDeliveryTiming(tx: Tx, id: string, b: { timing: DeliveryTiming | null; date?: string | null }, actor: Actor, emit: Emit) {
+  const { row } = await loadState(tx, id);
+  if (row.status === 'cancelled' || row.status === 'completed') throw conflict('not_open', `The order is ${row.status}`);
+  const c = timingColumns(b.timing, b.date);
+  await tx.query('UPDATE orders SET delivery_timing = $2, delivery_date = $3 WHERE id = $1', [id, c.delivery_timing, c.delivery_date]);
+  await addEvent(tx, id, 'delivery_timing', { timing: c.delivery_timing, date: c.delivery_date }, actor);
   await refresh(tx, id, emit, actor);
 }
 
@@ -499,12 +662,13 @@ async function stockOut(tx: Tx, orderType: OrderType, parcelId: string, actor: A
   }
 }
 
-export async function parcelAction(tx: Tx, parcelId: string, action: ParcelAction, b: { then?: 'cancel' | 'resend'; reason?: string | null; tracking_code?: string | null; note?: string | null },
+export async function parcelAction(tx: Tx, parcelId: string, action: ParcelAction,
+  b: { then?: 'cancel' | 'resend'; reason?: string | null; tracking_code?: string | null; note?: string | null; by_courier?: boolean },
   actor: Actor, emit: Emit) {
   const p = await loadParcel(tx, parcelId);
   const { row, state } = await loadState(tx, p.order_id);
   const pr = state.parcels.find((x) => x.id === parcelId)!;
-  refuse(parcelGuard(state, pr, action));
+  refuse(parcelGuard(state, pr, action, !!b.by_courier));
   const id = p.order_id;
   switch (action) {
     case 'ship':
@@ -547,6 +711,9 @@ export async function parcelAction(tx: Tx, parcelId: string, action: ParcelActio
       await tx.query(`UPDATE fulfillments SET status = 'returned', returned_at = now() WHERE id = $1`, [parcelId]);
       if (b.then === 'resend') await tx.query('UPDATE orders SET settled_at = NULL WHERE id = $1', [id]);
       await addEvent(tx, id, 'return_received', { parcel: parcelId, then: b.then ?? 'cancel' }, actor);
+      // The courier's "receive it when it is back" flag is done once it's back.
+      const cf = (await tx.query<{ id: string }>(`SELECT id FROM order_flags WHERE order_id = $1 AND status = 'open' AND type = 'courier_issue' AND source = 'courier'`, [id])).rows;
+      for (const f of cf) await resolveFlag(tx, f.id, true, b.then === 'resend' ? 'Parcel back with us: sending it again' : 'Parcel back with us', actor, emit);
       await refresh(tx, id, emit, actor);
       if ((b.then ?? 'cancel') === 'cancel') {
         const { state: s2 } = await loadState(tx, id);
@@ -606,8 +773,10 @@ async function autoSettle(tx: Tx, id: string, actor: Actor) {
 
 // ---------------------------------------------------------------- after a delivery
 
+export type ReturnKind = 'unwanted' | 'wrong_item' | 'damaged' | 'exchange' | 'other';
 export async function createReturn(tx: Tx, id: string, b: { items: { order_item_id: string; quantity: number }[]; reason?: string | null; fault: 'customer' | 'shop' | 'courier' | 'none';
-  return_shipping_cost?: number; customer_paid?: number; note?: string | null; receive_now?: boolean; damaged?: boolean; refund?: { amount: number; method: string } | null },
+  return_shipping_cost?: number; customer_paid?: number; note?: string | null; receive_now?: boolean; damaged?: boolean; refund?: { amount: number; method: string } | null;
+  kind?: ReturnKind; write_off?: boolean; refund_on_receipt?: { amount: number; method: string } | null },
 actor: Actor, emit: Emit) {
   const { state } = await loadState(tx, id);
   refuse(guard(state, 'create_return'));
@@ -621,18 +790,21 @@ actor: Actor, emit: Emit) {
     if (!Number.isInteger(l.quantity) || l.quantity <= 0 || l.quantity > it.delivered_quantity - it.returned_quantity - pending) throw conflict('over_return', 'More units than were delivered and not yet returned');
   }
   const rid = newId('return');
-  await tx.query(`INSERT INTO order_returns (id, order_id, reason, fault, items, return_shipping_cost, customer_paid, note, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    [rid, id, b.reason ?? null, b.fault, JSON.stringify(b.items), b.return_shipping_cost ?? 0, b.customer_paid ?? 0, b.note ?? null, actor.id]);
-  await addEvent(tx, id, 'return_requested', { return: rid, units: b.items.reduce((s, l) => s + l.quantity, 0), fault: b.fault }, actor);
-  if (b.receive_now) await receiveReturn(tx, rid, { damaged: !!b.damaged }, actor, emit);
+  const later = b.refund_on_receipt && b.refund_on_receipt.amount > 0 ? b.refund_on_receipt : null;
+  await tx.query(`INSERT INTO order_returns (id, order_id, reason, fault, items, return_shipping_cost, customer_paid, note, created_by, kind, write_off, refund_amount, refund_method)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+  [rid, id, b.reason ?? null, b.fault, JSON.stringify(b.items), b.return_shipping_cost ?? 0, b.customer_paid ?? 0, b.note ?? null, actor.id,
+    b.kind ?? 'other', !!b.write_off, later?.amount ?? 0, later?.method ?? null]);
+  await addEvent(tx, id, 'return_requested', { return: rid, units: b.items.reduce((s, l) => s + l.quantity, 0), fault: b.fault, kind: b.kind ?? 'other' }, actor);
+  if (b.receive_now) await receiveReturn(tx, rid, { damaged: !!(b.damaged || b.write_off) }, actor, emit);
   if (b.refund && b.refund.amount > 0) await recordRefund(tx, id, { amount: b.refund.amount, method: b.refund.method, note: 'Refund for returned goods' }, actor, emit);
   await refresh(tx, id, emit, actor);
   return rid;
 }
 
 export async function receiveReturn(tx: Tx, returnId: string, b: { damaged: boolean }, actor: Actor, emit: Emit) {
-  const r = (await tx.query<{ id: string; order_id: string; status: string; items: { order_item_id: string; quantity: number }[] }>(
-    'SELECT id, order_id, status, items FROM order_returns WHERE id = $1 FOR UPDATE', [returnId])).rows[0];
+  const r = (await tx.query<{ id: string; order_id: string; status: string; items: { order_item_id: string; quantity: number }[]; refund_amount: number; refund_method: string | null }>(
+    'SELECT id, order_id, status, items, refund_amount::float AS refund_amount, refund_method FROM order_returns WHERE id = $1 FOR UPDATE', [returnId])).rows[0];
   if (!r) throw notFound('No such return');
   if (r.status !== 'requested') throw conflict('already_received', 'This return was already received or cancelled');
   const { row } = await loadState(tx, r.order_id);
@@ -648,6 +820,31 @@ export async function receiveReturn(tx: Tx, returnId: string, b: { damaged: bool
   await tx.query(`UPDATE order_returns SET status = 'received', received_at = now(), damaged = $2 WHERE id = $1`, [returnId, b.damaged]);
   await addEvent(tx, r.order_id, 'return_received', { return: returnId, damaged: b.damaged }, actor);
   await refresh(tx, r.order_id, emit, actor);
+  // The money promised for when it's back: off what they still owe, the rest refunded.
+  if (r.refund_amount > 0) {
+    await giveBack(tx, r.order_id, r.refund_amount, r.refund_method ?? 'bkash', 'Refund for returned goods', actor, emit);
+    await tx.query('UPDATE order_returns SET refund_amount = 0 WHERE id = $1', [returnId]);
+  }
+}
+
+// Money back to a customer: first off what they still owe (the bill goes down), then the rest refunded, up to what
+// they paid. Returns how it went.
+export async function giveBack(tx: Tx, id: string, amount: number, method: string, note: string, actor: Actor, emit: Emit) {
+  const { state } = await loadState(tx, id);
+  const credit = Math.round(Math.min(amount, outstanding(state)) * 100) / 100;
+  if (credit > 0) {
+    await tx.query('UPDATE orders SET discount_total = discount_total + $2, total = GREATEST(0, total - $2) WHERE id = $1', [id, credit]);
+    await addEvent(tx, id, 'credited', { amount: credit, note }, actor);
+    await refresh(tx, id, emit, actor);
+  }
+  let refunded = 0;
+  const rest = Math.round((amount - credit) * 100) / 100;
+  if (rest > 0) {
+    const { state: after } = await loadState(tx, id);
+    refunded = Math.min(rest, refundable(after));
+    if (refunded > 0) await recordRefund(tx, id, { amount: refunded, method, note }, actor, emit);
+  }
+  return { credit, refunded };
 }
 
 export async function cancelReturn(tx: Tx, returnId: string, actor: Actor, emit: Emit) {
@@ -682,7 +879,9 @@ export async function exchangeOrder(tx: Tx, id: string, b: { items: NewOrderItem
 // ---------------------------------------------------------------- order care
 
 export async function addFlag(tx: Tx, id: string, b: { type: string; note?: string | null; follow_up_on?: string | null; source?: 'staff' | 'courier' | 'ai' | 'system' }, actor: Actor, emit: Emit) {
-  await loadState(tx, id);
+  const { row } = await loadState(tx, id);
+  // A cancelled order has nothing left to resolve (and no list would show the flag).
+  if (row.status === 'cancelled') throw conflict('cancelled', 'The order is cancelled: nothing to flag');
   // One open flag per type and order.
   const ex = (await tx.query<{ id: string }>(`SELECT id FROM order_flags WHERE order_id = $1 AND type = $2 AND status = 'open'`, [id, b.type])).rows[0];
   if (ex) {
@@ -704,6 +903,10 @@ export async function resolveFlag(tx: Tx, flagId: string, resolve: boolean, note
   if (!f) throw notFound('No such flag');
   if (resolve && f.status === 'resolved') return;
   if (!resolve && f.status === 'open') return;
+  if (!resolve) {
+    const o = (await tx.query<{ status: string }>('SELECT status FROM orders WHERE id = $1', [f.order_id])).rows[0];
+    if (o?.status === 'cancelled') throw conflict('cancelled', 'The order is cancelled: its flags stay closed');
+  }
   if (resolve) {
     await tx.query(`UPDATE order_flags SET status = 'resolved', resolved_at = now(), resolved_by = $2, resolution_note = $3 WHERE id = $1`, [flagId, actor.id, note]);
   } else {

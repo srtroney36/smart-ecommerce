@@ -12,7 +12,7 @@ export function NewOrder() {
   return (
     <>
       <PageHeader title="New order" subtitle="Take an order by phone, chat or at the counter." back={<Link to="/orders" className="text-sm text-brand">‹ Orders</Link>} />
-      <OrderForm draft={draft} setDraft={setDraft} submitLabel="Create order" onSubmit={() => create.mutate()} busy={create.isPending} error={create.error} />
+      <OrderForm draft={draft} setDraft={setDraft} submitLabel="Create order" onSubmit={() => create.mutate()} busy={create.isPending} error={create.error} paste />
     </>
   );
 }

@@ -1,10 +1,13 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState, type ReactNode } from 'react';
-import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { Badge, Button, clsx, ErrorNote, Field, Input, Spinner } from './components/ui.tsx';
 import { api, post } from './lib/api.ts';
 import { MeProvider, allows, useMe, type Me } from './lib/auth.tsx';
 import { CrumbProvider, TopBar } from './components/TopBar.tsx';
+import { Sidebar, type IconName } from './components/Sidebar.tsx';
+import { NewOrderProvider, useNewOrder } from './pages/orders/NewOrderDialog.tsx';
+import { EditOrderProvider } from './pages/orders/EditOrderDialog.tsx';
 import { useLiveUpdates } from './lib/live.ts';
 import { Dashboard } from './pages/Dashboard.tsx';
 import { Orders } from './pages/orders/Orders.tsx';
@@ -23,19 +26,19 @@ import { Accounting } from './pages/accounting/Accounting.tsx';
 import { Insights } from './pages/Insights.tsx';
 import { Settings } from './pages/settings/Settings.tsx';
 
-const NAV: { to: string; label: string; icon: string; perm?: string; badge?: 'inbox' | 'orders' }[] = [
-  { to: '/', label: 'Home', icon: '◧' },
-  { to: '/orders', label: 'Orders', icon: '▤', perm: 'orders:read', badge: 'orders' },
-  { to: '/inbox', label: 'Inbox', icon: '✉', perm: 'inbox:read', badge: 'inbox' },
-  { to: '/products', label: 'Products', icon: '◫', perm: 'products:read' },
-  { to: '/inventory', label: 'Stock', icon: '▦', perm: 'inventory:read' },
-  { to: '/customers', label: 'Customers', icon: '☺', perm: 'customers:read' },
-  { to: '/promotions', label: 'Promotions', icon: '%', perm: 'promotions:read' },
-  { to: '/content', label: 'Website', icon: '◰', perm: 'content:read' },
-  { to: '/insights', label: 'Reports', icon: '▲', perm: 'insights:read' },
-  { to: '/accounting', label: 'Accounting', icon: '৳', perm: 'accounting:read' },
-  { to: '/ai', label: 'AI agent', icon: '✦', perm: 'ai:read' },
-  { to: '/settings', label: 'Settings', icon: '⚙', perm: 'settings:read' },
+const NAV: { to: string; label: string; icon: IconName; perm?: string; badge?: 'inbox' | 'orders' }[] = [
+  { to: '/', label: 'Home', icon: 'home' },
+  { to: '/orders', label: 'Orders', icon: 'orders', perm: 'orders:read', badge: 'orders' },
+  { to: '/inbox', label: 'Inbox', icon: 'inbox', perm: 'inbox:read', badge: 'inbox' },
+  { to: '/products', label: 'Products', icon: 'products', perm: 'products:read' },
+  { to: '/inventory', label: 'Stock', icon: 'stock', perm: 'inventory:read' },
+  { to: '/customers', label: 'Customers', icon: 'customers', perm: 'customers:read' },
+  { to: '/promotions', label: 'Promotions', icon: 'promotions', perm: 'promotions:read' },
+  { to: '/content', label: 'Website', icon: 'website', perm: 'content:read' },
+  { to: '/insights', label: 'Reports', icon: 'reports', perm: 'insights:read' },
+  { to: '/accounting', label: 'Accounting', icon: 'accounting', perm: 'accounting:read' },
+  { to: '/ai', label: 'AI agent', icon: 'ai', perm: 'ai:read' },
+  { to: '/settings', label: 'Settings', icon: 'settings', perm: 'settings:read' },
 ];
 
 function toRgbChannels(hex: string | undefined, fallback: string) {
@@ -62,7 +65,7 @@ export function App() {
   // flips the query back to pending, and swapping in the spinner then would unmount the sign-in form and lose what was typed.
   if (!me.isFetched) return <Spinner className="pt-40" />;
   if (!me.data) return <SignIn />;
-  return <MeProvider me={me.data}><CrumbProvider><Shell /></CrumbProvider></MeProvider>;
+  return <MeProvider me={me.data}><CrumbProvider><NewOrderProvider><EditOrderProvider><Shell /></EditOrderProvider></NewOrderProvider></CrumbProvider></MeProvider>;
 }
 
 function SignIn() {
@@ -116,47 +119,34 @@ function Shell() {
   const badge = (b?: 'inbox' | 'orders') => b === 'inbox' ? (inbox.data ? inbox.data.needs_you + inbox.data.drafts : 0) : b === 'orders' ? processing.data?.stages.to_confirm?.count ?? 0 : 0;
   const nav = NAV.filter((n) => can(n.perm));
   const guard = (perm: string, el: ReactNode) => (can(perm) ? el : <Navigate to="/" />);
-  const full = loc.pathname.startsWith('/inbox');
+  // Full-height pages lay themselves out (their own scrolling parts): the inbox, and the orders list.
+  const full = loc.pathname.startsWith('/inbox') || loc.pathname === '/orders';
+  const newOrder = useNewOrder();
+  const [panel, setPanel] = useState(true);
+  // N, anywhere outside a text field: a new order.
+  useEffect(() => {
+    if (!can('orders:write')) return;
+    const key = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (e.key.toLowerCase() !== 'n' || e.metaKey || e.ctrlKey || e.altKey || t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName)) return;
+      if (document.querySelector('[role=dialog], .fixed.inset-0')) return; // not while a window is open
+      e.preventDefault();
+      newOrder();
+    };
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  }, [newOrder]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
-    <div className="flex min-h-screen bg-canvas">
-      <aside className={clsx('no-print fixed inset-y-0 left-0 z-40 flex w-56 shrink-0 flex-col border-r border-[#2A2B2F] bg-[#151517] text-white transition-transform md:sticky md:top-0 md:h-screen md:translate-x-0', open ? 'translate-x-0' : '-translate-x-full')}>
-        <div className="flex h-11 items-center gap-2.5 border-b border-[#2A2B2F] px-4">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-brand-lime text-sm font-extrabold text-brand-limeFg">S</div>
-          <span className="font-semibold tracking-tight text-white">Store admin</span>
-        </div>
-        <nav className="flex-1 space-y-0.5 overflow-y-auto p-2">
-          {nav.map((n) => {
-            const count = badge(n.badge);
-            return (
-              <NavLink key={n.to} to={n.to} end={n.to === '/'} onClick={() => setOpen(false)}
-                className={({ isActive }) => clsx('flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm transition-colors',
-                  isActive ? 'bg-[#263319] font-medium text-brand-onDark ring-1 ring-inset ring-brand-lime/25' : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white')}>
-                {({ isActive }) => (
-                  <>
-                    <span className={clsx('w-4 text-center', isActive ? 'text-brand-lime' : 'text-zinc-500')}>{n.icon}</span>
-                    <span className="flex-1">{n.label}</span>
-                    {count > 0 && (
-                      <span className={clsx('rounded-full px-2 py-0.5 text-[11px] font-bold leading-none tabular-nums',
-                        isActive || n.badge === 'inbox' ? 'bg-brand-lime text-brand-limeFg' : 'bg-white/15 text-zinc-200')}>
-                        {count}
-                      </span>
-                    )}
-                  </>
-                )}
-              </NavLink>
-            );
-          })}
-        </nav>
-        <div className="border-t border-[#2A2B2F] p-3 text-sm">
-          <div className="truncate font-medium text-zinc-100">{me.user.name}</div>
-          <div className="truncate text-xs text-zinc-400">{me.user.email}</div>
-          <button className="mt-1 text-xs font-medium text-brand-onDark hover:underline" onClick={async () => { await post('/admin/auth/logout'); qc.clear(); location.href = '/'; }}>Sign out</button>
-        </div>
-      </aside>
-      {open && <div className="fixed inset-0 z-30 bg-black/50 md:hidden" onClick={() => setOpen(false)} />}
-      <main className="flex min-w-0 flex-1 flex-col">
+    // One dark frame (the sidebar and the top bar); the page sits in a light panel with its corner rounded where they meet,
+    // and scrolls inside it, so the bar never scrolls away.
+    <div className="flex h-screen overflow-hidden bg-[#151517] print:block print:h-auto print:overflow-visible print:bg-white">
+      <Sidebar items={nav.map((n) => ({ to: n.to, label: n.label, icon: n.icon, badge: badge(n.badge) }))} user={me.user} newOrder={can('orders:write')} onNewOrder={newOrder}
+        mobileOpen={open} onMobileClose={() => setOpen(false)} onPanelChange={setPanel}
+        onSignOut={async () => { await post('/admin/auth/logout'); qc.clear(); location.href = '/'; }} />
+      <main className="flex min-w-0 flex-1 flex-col print:block">
         <TopBar onMenu={() => setOpen(true)} />
-        <div className={clsx('flex-1', full ? '' : 'p-4 md:px-6 md:py-5')}>
+        {/* data-content-area: the white page area; windows like New order centre themselves in it, not on the whole screen. */}
+        <div data-content-area className={clsx('min-h-0 flex-1 bg-canvas print:overflow-visible print:rounded-none', panel && 'md:rounded-tl-2xl', full ? 'overflow-hidden' : 'overflow-auto p-4 md:px-8 md:py-6')}>
           <Routes>
             <Route path="/" element={<Dashboard />} />
             <Route path="/orders" element={guard('orders:read', <Orders />)} />

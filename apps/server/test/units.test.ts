@@ -36,6 +36,15 @@ describe('order state', () => {
     assert.equal(guard(order({ order_type: 'pre_order', production_status: 'ready' }), 'create_parcel'), null);
     assert.equal(guard(order({ parcels: [{ id: 'p', status: 'shipped', items: [] }] }), 'cancel')?.code, 'parcel_on_road');
     assert.equal(parcelGuard(order(), { id: 'p', status: 'delivered', items: [] }, 'ship')?.code, 'invalid_parcel_transition');
+    // Delivered goods aren't cancelled: they're taken back.
+    assert.equal(guard(order({ parcels: [{ id: 'p', status: 'delivered', items: [] }] }), 'cancel')?.code, 'delivered');
+  });
+  it('on hold: staff can\'t send it out, but what the courier reports still applies', () => {
+    const packed = { id: 'p', status: 'packed' as const, items: [] };
+    assert.equal(parcelGuard(order({ on_hold: true }), packed, 'ship')?.code, 'on_hold');
+    assert.equal(parcelGuard(order({ on_hold: true }), packed, 'deliver')?.code, 'on_hold');
+    assert.equal(parcelGuard(order({ on_hold: true }), packed, 'ship', true), null);
+    assert.equal(parcelGuard(order({ on_hold: true }), { ...packed, status: 'shipped' }, 'deliver'), null);
   });
   it('a cancelled order holding money is refund_due', () => {
     assert.equal(derive(order({ status: 'cancelled', txns: [{ kind: 'payment', amount: 200 }] })).payment_status, 'refund_due');

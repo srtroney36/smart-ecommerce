@@ -1,6 +1,7 @@
 // The admin's small UI kit: consistent, quiet, readable. Tailwind only.
 import clsx from 'clsx';
 import { useEffect, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from 'react';
+import { TopBarSlot, useCrumbs } from './pageChrome.tsx';
 
 export { clsx };
 
@@ -75,6 +76,17 @@ export const Badge = ({ tone = 'grey', children, className }: { tone?: Tone; chi
   <span className={clsx('inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium whitespace-nowrap', TONES[tone], className)}>{children}</span>;
 
 export function PageHeader({ title, subtitle, actions, back }: { title: ReactNode; subtitle?: ReactNode; actions?: ReactNode; back?: ReactNode }) {
+  const crumbs = useCrumbs();
+  // A section's own page (Customers, Products, Home…), or a title that just repeats the bar's crumb (a customer's name):
+  // the bar's bold crumb is the title, the subtitle and buttons go up beside it, and nothing is left to show here.
+  if (crumbs.length === 1 || (typeof title === 'string' && title === crumbs[crumbs.length - 1]?.label)) {
+    return (
+      <TopBarSlot>
+        {subtitle && <span className="mr-auto truncate text-[13px] text-zinc-400">{subtitle}</span>}
+        <div className="flex flex-wrap items-center gap-2">{actions}</div>
+      </TopBarSlot>
+    );
+  }
   return (
     <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
       <div>

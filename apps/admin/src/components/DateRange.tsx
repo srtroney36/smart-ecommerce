@@ -11,10 +11,10 @@ const same = (a: Range, b: Range) => (a === null || b === null ? a === b : a.fro
 export function UnitSwitch({ value, onChange }: { value: Range; onChange: (r: Range) => void }) {
   const unit = unitOf(value);
   return (
-    <div role="group" aria-label="Period" className="flex h-7 items-stretch rounded-lg bg-slate-100 p-0.5">
+    <div role="group" aria-label="Period" className="flex h-8 items-stretch rounded-lg bg-white/[0.05] p-0.5">
       {UNITS.map((u) => (
         <button key={u.value} type="button" aria-pressed={unit === u.value} onClick={() => onChange(switchUnit(u.value, value))}
-          className={clsx('rounded-md px-2 text-xs transition', unit === u.value ? 'bg-white font-medium text-ink shadow-sm' : 'text-ink-mute hover:text-ink')}>
+          className={clsx('w-11 rounded-md text-center text-[13px] transition 2xl:w-[3.25rem]', unit === u.value ? 'bg-white/[0.14] font-semibold text-zinc-100' : 'text-zinc-500 hover:text-zinc-200')}>
           {u.label}
         </button>
       ))}
@@ -34,18 +34,23 @@ export function DateRangeNav({ value, onChange }: { value: Range; onChange: (r: 
     return () => { document.removeEventListener('mousedown', down); window.removeEventListener('keydown', key); };
   }, [open]);
 
-  const arrow = 'flex h-full w-6 items-center justify-center text-ink-soft transition hover:bg-slate-100 hover:text-ink disabled:cursor-not-allowed disabled:opacity-30';
+  const arrow = 'flex h-full w-7 items-center justify-center text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-30';
   return (
     <div ref={box} className="relative flex items-stretch gap-2">
-      <div className="flex h-7 items-stretch overflow-hidden rounded-lg border border-line/80 bg-white">
+      <div className="flex h-8 items-stretch overflow-hidden rounded-lg border border-white/[0.07] bg-white/[0.04]">
         <button type="button" className={arrow} disabled={!value} onClick={() => value && onChange(shiftRange(value, -1))} aria-label="Previous period">‹</button>
         <button type="button" onClick={() => setOpen((o) => !o)}
-          className="min-w-[7rem] whitespace-nowrap border-x border-line/80 px-2 text-xs font-medium tabular-nums text-ink transition hover:bg-slate-50">{periodLabel(value)}</button>
+          title={periodLabel(value)} className="w-44 truncate whitespace-nowrap border-x border-white/[0.07] px-2 text-center text-[13px] font-medium tabular-nums text-zinc-200 transition hover:bg-white/10 2xl:w-[13.5rem]">
+          {/* "This week · 30 Nov – 6 Dec": the word part only on wide screens, so the box can stay one fixed size */}
+          {periodLabel(value).includes(' · ')
+            ? <><span className="hidden 2xl:inline">{periodLabel(value).split(' · ')[0]} · </span>{periodLabel(value).split(' · ').slice(1).join(' · ')}</>
+            : periodLabel(value)}
+        </button>
         <button type="button" className={arrow} disabled={!value} onClick={() => value && onChange(shiftRange(value, 1))} aria-label="Next period">›</button>
       </div>
       <button type="button" onClick={() => setOpen((o) => !o)} aria-label="Pick dates" aria-expanded={open}
-        className={clsx('flex h-7 w-7 items-center justify-center rounded-lg border transition',
-          open ? 'border-brand bg-brand-soft text-brand-dark' : 'border-line/80 bg-white text-ink-mute hover:bg-slate-100 hover:text-ink')}>
+        className={clsx('flex h-8 w-8 items-center justify-center rounded-lg border transition',
+          open ? 'border-brand-lime/60 bg-brand-lime/15 text-brand-onDark' : 'border-white/[0.07] bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-zinc-100')}>
         <CalendarIcon />
       </button>
       {open && <RangePicker value={value} onApply={(r) => { onChange(r); setOpen(false); }} onCancel={() => setOpen(false)} />}

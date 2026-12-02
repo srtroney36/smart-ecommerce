@@ -7,13 +7,24 @@ import { shopDay, shopDayStart } from '../../lib/time.ts';
 import { deliveryRecord } from '../customers/service.ts';
 import { economicsFor } from './economics.ts';
 import { loadState } from './service.ts';
-import { ACTIVE_STAGES, allowedActions, allowedParcelActions, outstanding, refundable, STAGE_SQL, STAGES, STOCK_IN_SQL, UNALLOCATED_SQL, WAITING_SINCE_SQL, type Stage } from './state.ts';
+import { ACTIVE_STAGES, FLAGGED_SQL, allowedActions, allowedParcelActions, guard, outstanding, refundable, STAGE_SQL, STAGES, STOCK_IN_SQL, UNALLOCATED_SQL, WAITING_SINCE_SQL, type Stage } from './state.ts';
 
 type Q = Pick<Tx, 'query'>;
 
+// "Issue solved": the order was flagged and the flag was resolved, nothing is flagged now, and nothing from it is still
+// under way (goods coming back, or the replacement it was exchanged for still on its way).
+const LAST_RESOLVED = `(SELECT json_build_object('type', fl.type, 'note', fl.resolution_note, 'at', fl.resolved_at, 'by', s.name)
+  FROM order_flags fl LEFT JOIN staff_users s ON s.id = fl.resolved_by WHERE fl.order_id = o.id AND fl.status = 'resolved' ORDER BY fl.resolved_at DESC NULLS LAST LIMIT 1)`;
+const REPLACEMENT_OUT = `EXISTS (SELECT 1 FROM orders ro WHERE ro.id = o.replaced_by_order_id AND ro.deleted_at IS NULL
+  AND (SELECT ${STAGE_SQL} FROM orders o WHERE o.id = ro.id) NOT IN ('delivered', 'settled', 'closed'))`;
+type Solved = { type: string; note: string | null; at: string; by: string | null };
+const issueSolved = (r: { last_resolved?: Solved | null; open_flags: number; stage: string; replacement_out?: boolean }) =>
+  r.last_resolved && !r.open_flags && r.stage !== 'returning' && !r.replacement_out ? r.last_resolved : null;
+
 export async function orderDetail(ctx: Ctx, db: Q, id: string) {
-  const o = (await db.query<Record<string, unknown> & { id: string; customer_phone: string; replaces_order_id: string | null; replaced_by_order_id: string | null }>(
-    `SELECT o.*, ${STAGE_SQL} AS stage,
+  const o = (await db.query<Record<string, unknown> & { id: string; customer_phone: string; replaces_order_id: string | null; replaced_by_order_id: string | null;
+    stage: string; last_resolved: Solved | null; replacement_out: boolean }>(
+    `SELECT o.*, ${STAGE_SQL} AS stage, ${LAST_RESOLVED} AS last_resolved, ${REPLACEMENT_OUT} AS replacement_out,
       (SELECT display_id FROM orders r WHERE r.id = o.replaces_order_id) AS replaces_display_id,
       (SELECT display_id FROM orders r WHERE r.id = o.replaced_by_order_id) AS replaced_by_display_id
      FROM orders o WHERE o.id = $1 AND o.deleted_at IS NULL`, [id])).rows[0];
@@ -23,12 +34,14 @@ export async function orderDetail(ctx: Ctx, db: Q, id: string) {
     db.query(`SELECT f.*, COALESCE((SELECT json_agg(json_build_object('order_item_id', fi.order_item_id, 'quantity', fi.quantity)) FROM fulfillment_items fi WHERE fi.fulfillment_id = f.id), '[]') AS items
       FROM fulfillments f WHERE f.order_id = $1 ORDER BY f.created_at`, [id]),
     db.query('SELECT * FROM order_transactions WHERE order_id = $1 ORDER BY at', [id]),
-    db.query('SELECT * FROM order_returns WHERE order_id = $1 ORDER BY created_at', [id]),
+    db.query(`SELECT r.*, ro.display_id AS replacement_display_id, (SELECT ${STAGE_SQL} FROM orders o WHERE o.id = r.replacement_order_id) AS replacement_stage
+      FROM order_returns r LEFT JOIN orders ro ON ro.id = r.replacement_order_id WHERE r.order_id = $1 ORDER BY r.created_at`, [id]),
     db.query('SELECT * FROM order_flags WHERE order_id = $1 ORDER BY status, created_at DESC', [id]),
     db.query('SELECT id, kind, data, actor_id, actor_name, at FROM order_events WHERE order_id = $1 ORDER BY at, id', [id]),
     o.conversation_id ? db.query('SELECT id, channel, name, stage FROM conversations WHERE id = $1', [o.conversation_id]) : Promise.resolve({ rows: [] }),
   ]);
   const { state } = await loadState(db, id, false);
+  const openReturn = (returns.rows as { status: string }[]).some((r) => r.status === 'requested');
   const econ = (await economicsFor(ctx, db, [id])).get(id) ?? null;
   return {
     order: {
@@ -36,8 +49,16 @@ export async function orderDetail(ctx: Ctx, db: Q, id: string) {
         ...p, actions: allowedParcelActions(state, state.parcels.find((x) => x.id === p.id)!),
       })),
       transactions: txns.rows, returns: returns.rows, flags: flags.rows, events: events.rows, conversation: conv.rows[0] ?? null,
+      issue_solved: issueSolved({ ...o, open_flags: (flags.rows as { status: string }[]).filter((f) => f.status === 'open').length }),
     },
     actions: allowedActions(state),
+    // What the Edit order window can't change right now, and why (null: open).
+    // correction: delivered, so changing the items corrects the record (the stock follows what was really sent).
+    edit_locks: {
+      items: !guard(state, 'edit_items') ? null : (openReturn ? 'A return is open on this order: finish it first' : guard(state, 'correct_items')?.message ?? null),
+      correction: !!guard(state, 'edit_items') && !guard(state, 'correct_items') && !openReturn,
+      details: guard(state, 'edit_contact')?.message ?? null,
+    },
     money: { outstanding: outstanding(state), refundable: refundable(state) },
     economics: econ,
     delivery_record: await deliveryRecord(db, o.customer_phone),
@@ -49,15 +70,40 @@ export type ListFilter = {
   from?: string; to?: string; customer_id?: string; flagged?: boolean; on_hold?: boolean; courier?: string;
   // carry: also orders placed before `from` that are still in progress (so a month view doesn't hide open work).
   carry?: boolean;
+  issue?: Issue;
   sort: 'newest' | 'oldest' | 'waiting'; limit: number; offset: number;
 };
-export type CountFilter = Partial<Omit<ListFilter, 'stage' | 'sort' | 'limit' | 'offset'>>;
+export type CountFilter = Partial<Omit<ListFilter, 'stage' | 'sort' | 'limit' | 'offset' | 'issue'>>;
+
+// The Issues view: what needs action (whatever its date), and the log of how problems ended, each dated by when it
+// happened (resolved, cancelled, sent back or returned, exchanged), not when the order was placed.
+export const ISSUES = ['open', 'resolved', 'cancelled', 'returns', 'exchanges'] as const;
+export type Issue = (typeof ISSUES)[number];
+const REPLACEMENT_LIVE = `(o.replaces_order_id IS NOT NULL AND (${STAGE_SQL}) NOT IN ('delivered', 'settled', 'closed'))`;
+const ISSUE: Record<Issue, { where: string; at: string; events: string[] }> = {
+  // Flagged (open flags, on any non-cancelled order), coming back, or a replacement still on its way. Waiting since the
+  // flag was raised, else since it entered its stage.
+  open: { where: `((o.status <> 'cancelled' AND ${FLAGGED_SQL}) OR (${STAGE_SQL}) = 'returning' OR ${REPLACEMENT_LIVE})`,
+    at: `COALESCE((SELECT min(fl.created_at) FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'open'), ${WAITING_SINCE_SQL})`,
+    events: ['flag_added', 'sent_back', 'return_requested', 'returning', 'exchanged'] },
+  resolved: { where: `EXISTS (SELECT 1 FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'resolved')`,
+    at: `(SELECT max(fl.resolved_at) FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'resolved')`, events: ['flag_resolved'] },
+  cancelled: { where: `o.status = 'cancelled'`, at: 'o.cancelled_at', events: ['cancelled'] },
+  returns: { where: `(EXISTS (SELECT 1 FROM order_returns r WHERE r.order_id = o.id) OR EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status IN ('returning', 'returned')))`,
+    at: `GREATEST((SELECT max(r.created_at) FROM order_returns r WHERE r.order_id = o.id), (SELECT max(f.returning_at) FROM fulfillments f WHERE f.order_id = o.id),
+      (SELECT max(e.at) FROM order_events e WHERE e.order_id = o.id AND e.kind IN ('sent_back', 'returning', 'return_requested')), (SELECT max(COALESCE(f.returned_at, f.shipped_at, f.packed_at)) FROM fulfillments f WHERE f.order_id = o.id AND f.status IN ('returning', 'returned')))`,
+    events: ['sent_back', 'return_requested', 'return_received', 'returning', 'return_cancelled'] },
+  exchanges: { where: 'o.replaced_by_order_id IS NOT NULL', at: '(SELECT ro.created_at FROM orders ro WHERE ro.id = o.replaced_by_order_id)', events: ['exchanged'] },
+};
+// The latest event that says what happened, for the log line.
+const issueEvent = (i: Issue) => `(SELECT json_build_object('kind', e.kind, 'data', e.data, 'actor_name', e.actor_name, 'at', e.at) FROM order_events e
+  WHERE e.order_id = o.id AND e.kind IN (${ISSUE[i].events.map((k) => `'${k}'`).join(', ')}) ORDER BY e.at DESC, e.id DESC LIMIT 1)`;
 
 // The card / row every list shows: who, what, how much, where it waits and since when, open flags, the parcel.
 const CARD = `o.id, o.display_id, o.status, o.payment_status, o.fulfillment_status, o.return_status, o.order_type, o.production_status, o.source,
   o.created_via, o.customer_id, o.customer_name, o.customer_phone, o.shipping_address, o.shipping_area, o.shipping_district, o.customer_note,
   o.payment_method, o.subtotal, o.shipping_total, o.discount_total, o.total, o.paid_total, o.refunded_total, o.on_hold, o.hold_reason,
-  o.placed_at, o.confirmed_at, o.completed_at, o.cancelled_at, o.settled_at, o.conversation_id, o.created_at, o.customer_alt_phone, o.tracking_sent_at,
+  o.placed_at, o.confirmed_at, o.completed_at, o.cancelled_at, o.settled_at, o.conversation_id, o.created_at, o.customer_alt_phone, o.tracking_sent_at, o.delivery_timing, o.delivery_date,
   -- Who took it: the staff member's name (customers and the AI take theirs themselves; created_via says which).
   (SELECT s.name FROM staff_users s WHERE s.id = o.created_by) AS created_by_name,
   GREATEST(0, o.total - (o.paid_total - o.refunded_total)) AS outstanding,
@@ -70,10 +116,19 @@ const CARD = `o.id, o.display_id, o.status, o.payment_status, o.fulfillment_stat
     'courier_fee', f.courier_fee, 'fee_confirmed', f.fee_confirmed) ORDER BY f.created_at)
     FROM fulfillments f WHERE f.order_id = o.id AND f.status <> 'cancelled'), '[]') AS parcels,
   COALESCE((SELECT json_agg(json_build_object('id', fl.id, 'type', fl.type, 'note', fl.note, 'follow_up_on', fl.follow_up_on))
-    FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'open'), '[]') AS open_flags`;
+    FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'open'), '[]') AS open_flags,
+  -- Goods coming back (a return or an exchange), and the exchange's other side: the replacement (with how far it's got)
+  -- or, on a replacement, the order it replaces and whether the old goods are back yet.
+  COALESCE((SELECT json_agg(json_build_object('id', r.id, 'kind', r.kind, 'write_off', r.write_off, 'units', (SELECT COALESCE(sum((x->>'quantity')::int), 0) FROM jsonb_array_elements(r.items) x),
+    'refund_amount', r.refund_amount, 'replacement_display_id', (SELECT ro.display_id FROM orders ro WHERE ro.id = r.replacement_order_id)) ORDER BY r.created_at)
+    FROM order_returns r WHERE r.order_id = o.id AND r.status = 'requested'), '[]') AS open_returns,
+  (SELECT ro.display_id FROM orders ro WHERE ro.id = o.replaced_by_order_id) AS replaced_by_display_id,
+  (SELECT ro.display_id FROM orders ro WHERE ro.id = o.replaces_order_id) AS replaces_display_id,
+  (SELECT bool_and(r.status <> 'requested') FROM order_returns r WHERE r.replacement_order_id = o.id) AS old_goods_back,
+  ${LAST_RESOLVED} AS last_resolved, (o.replaced_by_order_id IS NOT NULL AND ${REPLACEMENT_OUT}) AS replacement_out`;
 
 // The WHERE every order list and count shares: search, filters and the period (by when the order was placed).
-function orderWhere(f: CountFilter & { stage?: Stage }, opts: { period?: 'in' | 'before' } = {}) {
+function orderWhere(f: CountFilter & { stage?: Stage; issue?: Issue }, opts: { period?: 'in' | 'before' } = {}) {
   const where = ['o.deleted_at IS NULL'];
   const vals: unknown[] = [];
   const p = (v: unknown) => { vals.push(v); return `$${vals.length}`; };
@@ -90,10 +145,13 @@ function orderWhere(f: CountFilter & { stage?: Stage }, opts: { period?: 'in' | 
   if (f.source?.length) where.push(`o.source = ANY(${p(f.source)})`);
   if (f.order_type) where.push(`o.order_type = ${p(f.order_type)}`);
   if (f.customer_id) where.push(`o.customer_id = ${p(f.customer_id)}`);
-  if (f.flagged) where.push(`EXISTS (SELECT 1 FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'open')`);
+  if (f.flagged) where.push(`o.status <> 'cancelled'`, FLAGGED_SQL);
   if (f.on_hold !== undefined) where.push(f.on_hold ? 'o.on_hold' : 'NOT o.on_hold');
   if (f.courier) where.push(`EXISTS (SELECT 1 FROM fulfillments fc WHERE fc.order_id = o.id AND fc.courier = ${p(f.courier)} AND fc.status <> 'cancelled')`);
-  if (f.stage) where.push(`(${STAGE_SQL}) = ${p(f.stage)}`);
+  // stage=flagged (older links): the flagged orders, whatever stage they're in.
+  if (f.stage === 'flagged') where.push(`o.status <> 'cancelled'`, FLAGGED_SQL);
+  else if (f.stage) where.push(`(${STAGE_SQL}) = ${p(f.stage)}`);
+  if (f.issue) where.push(ISSUE[f.issue].where);
   const from = f.from ? shopDayStart(f.from) : null;
   const to = f.to ? new Date(shopDayStart(f.to).getTime() + 86400_000) : null;
   const active = () => `(${STAGE_SQL}) = ANY(${p(ACTIVE_STAGES)})`;
@@ -101,6 +159,12 @@ function orderWhere(f: CountFilter & { stage?: Stage }, opts: { period?: 'in' | 
     // Only orders from before the period that are still in progress.
     if (!from) where.push('false');
     else where.push(`o.placed_at < ${p(from)}`, active());
+  } else if (f.issue === 'open') {
+    // What needs action shows whatever its date.
+  } else if (f.issue) {
+    const at = ISSUE[f.issue].at;
+    if (from) where.push(`${at} >= ${p(from)}`);
+    if (to) where.push(`${at} < ${p(to)}`);
   } else {
     const inPeriod = [from && `o.placed_at >= ${p(from)}`, to && `o.placed_at < ${p(to)}`].filter(Boolean).join(' AND ');
     if (inPeriod) where.push(f.carry && from ? `((${inPeriod}) OR (o.placed_at < ${p(from)} AND ${active()}))` : inPeriod);
@@ -110,10 +174,14 @@ function orderWhere(f: CountFilter & { stage?: Stage }, opts: { period?: 'in' | 
 
 export async function listOrders(db: Q, f: ListFilter) {
   const { w, vals } = orderWhere(f);
-  const order = f.sort === 'oldest' ? 'o.placed_at ASC' : f.sort === 'waiting' ? 'waiting_since ASC NULLS LAST' : 'o.placed_at DESC NULLS LAST, o.created_at DESC';
+  // Issues: what needs action, longest waiting first; the logs, latest first.
+  const order = f.issue === 'open' ? 'issue_at ASC NULLS LAST' : f.issue ? 'issue_at DESC NULLS LAST'
+    : f.sort === 'oldest' ? 'o.placed_at ASC' : f.sort === 'waiting' ? 'waiting_since ASC NULLS LAST' : 'o.placed_at DESC NULLS LAST, o.created_at DESC';
+  const extra = f.issue ? `, ${ISSUE[f.issue].at} AS issue_at, ${issueEvent(f.issue)} AS issue_event` : '';
   const count = (await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM orders o ${w}`, vals)).rows[0].n;
-  const rows = (await db.query(`SELECT * FROM (SELECT ${CARD} FROM orders o ${w}) o ORDER BY ${order} LIMIT ${f.limit} OFFSET ${f.offset}`, vals)).rows;
-  return { orders: rows, count };
+  const rows = (await db.query<Record<string, unknown> & { last_resolved: Solved | null; open_flags: unknown[]; stage: string; replacement_out: boolean }>(
+    `SELECT * FROM (SELECT ${CARD}${extra} FROM orders o ${w}) o ORDER BY ${order} LIMIT ${f.limit} OFFSET ${f.offset}`, vals)).rows;
+  return { orders: rows.map(({ last_resolved, replacement_out, ...r }) => ({ ...r, issue_solved: issueSolved({ last_resolved, replacement_out, stage: r.stage, open_flags: r.open_flags.length }) })), count };
 }
 
 // Each stage's count and how long its oldest order has waited, for the same search, filters and period as the
@@ -132,12 +200,19 @@ export async function stageCounts(db: Q, f: CountFilter = {}, now = new Date()) 
   const before = orderWhere(f, { period: 'before' });
   const earlierOpen = f.from && !f.carry ? (await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM orders o ${before.w}`, before.vals)).rows[0].n : 0;
   const flags = (await db.query<{ open: number; due: number; drafts: number; unallocated: number; unallocated_stock_in: number }>(
-    `SELECT (SELECT count(DISTINCT fl.order_id)::int FROM order_flags fl JOIN orders o ON o.id = fl.order_id WHERE fl.status = 'open' AND o.deleted_at IS NULL) AS open,
-       (SELECT count(*)::int FROM order_flags fl JOIN orders o ON o.id = fl.order_id WHERE fl.status = 'open' AND fl.follow_up_on <= $1::date AND o.deleted_at IS NULL) AS due,
+    `SELECT (SELECT count(DISTINCT fl.order_id)::int FROM order_flags fl JOIN orders o ON o.id = fl.order_id WHERE fl.status = 'open' AND o.deleted_at IS NULL AND o.status <> 'cancelled') AS open,
+       (SELECT count(*)::int FROM order_flags fl JOIN orders o ON o.id = fl.order_id WHERE fl.status = 'open' AND fl.follow_up_on <= $1::date AND o.deleted_at IS NULL AND o.status <> 'cancelled') AS due,
        (SELECT count(*)::int FROM orders o WHERE o.status = 'draft' AND o.deleted_at IS NULL AND o.created_via = 'ai') AS drafts,
        (SELECT count(*)::int FROM orders o WHERE o.status IN ('pending', 'confirmed') AND o.deleted_at IS NULL AND ${UNALLOCATED_SQL} > 0) AS unallocated,
        (SELECT count(*)::int FROM orders o WHERE o.status IN ('pending', 'confirmed') AND o.deleted_at IS NULL AND ${UNALLOCATED_SQL} > 0 AND ${STOCK_IN_SQL}) AS unallocated_stock_in`, [shopDay(now)])).rows[0];
+  // The Issues button's badge (needs action) and each log's count for the same search and period.
+  const issues: Record<string, number> = {};
+  for (const i of ISSUES) {
+    const q = orderWhere({ ...f, carry: false, issue: i });
+    issues[i] = (await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM orders o ${q.w}`, q.vals)).rows[0].n;
+  }
   return {
+    issues,
     stages: Object.fromEntries(STAGES.map((s) => {
       const r = rows.find((x) => x.stage === s);
       return [s, { count: r?.n ?? 0, on_hold: r?.held ?? 0, oldest_waiting_minutes: r?.oldest ? Math.max(0, Math.floor((now.getTime() - new Date(r.oldest).getTime()) / 60_000)) : null }];

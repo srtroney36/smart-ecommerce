@@ -5,28 +5,37 @@ import { FulfilStatus, OrderStatus, PaymentStatus } from '../../components/statu
 import { Button, ErrorNote, Input, Modal } from '../../components/ui.tsx';
 import { label, taka } from '../../lib/format.ts';
 
+export type IssueSolved = { type: string; note: string | null; at: string; by: string | null };
 export type OrderCard = {
   id: string; display_id: number; status: string; payment_status: string; fulfillment_status: string; order_type: string; production_status: string | null;
   source: string; created_via: string; customer_name: string; customer_phone: string; shipping_address: string; shipping_area: string | null; shipping_district: string;
   customer_note: string | null; payment_method: string; subtotal: number; shipping_total: number; discount_total: number; total: number; paid_total: number; outstanding: number;
   on_hold: boolean; hold_reason: string | null; placed_at: string; stage: string; waiting_since: string | null; conversation_id: string | null;
   unallocated: number; stock_in: boolean; settled_at: string | null; customer_alt_phone: string | null; tracking_sent_at: string | null; created_by_name: string | null;
+  delivery_timing?: string | null; delivery_date?: string | null;
   items: { id: string; title: string; variant_title: string | null; sku: string | null; thumbnail: string | null; quantity: number; unit_price: number; remaining: number; allocated: boolean }[];
   parcels: { id: string; status: string; courier: string; consignment_id: string | null; tracking_code: string | null; tracking_url?: string | null; courier_status: string | null; issue: string | null; cod_amount: number | null;
     courier_fee: number; fee_confirmed: boolean }[];
   open_flags: { id: string; type: string; note: string | null; follow_up_on: string | null }[];
+  // Goods coming back, and an exchange's other side (see queries.ts CARD).
+  open_returns?: { id: string; kind: string; write_off: boolean; units: number; refund_amount: number | string; replacement_display_id: number | null }[];
+  replaced_by_display_id?: number | null; replaces_display_id?: number | null; old_goods_back?: boolean | null;
+  // In the Issues view: when it happened, and the latest event saying what.
+  // Flagged, then resolved, with nothing from it still under way: "Issue solved", and how.
+  issue_solved?: IssueSolved | null;
+  issue_at?: string | null; issue_event?: { kind: string; data: Record<string, unknown>; actor_name: string | null; at: string } | null;
 };
 
 export const STAGES = [
-  { value: 'flagged', label: 'Flagged', help: 'Flagged for a follow-up: resolve each one to send it back to its stage, cancel or delete it, or record it as delivered directly' },
+  { value: 'flagged', label: 'Flagged', help: 'Flagged for a follow-up: resolve each one: back to its stage, cancel or delete it, delivered directly, or a return or exchange' },
   { value: 'to_confirm', label: 'To confirm', help: 'Placed: call the customer and confirm. Unallocated orders wait here until their stock comes in' },
   { value: 'in_production', label: 'In production', help: 'Pre-orders and custom pieces being made' },
-  { value: 'to_pack', label: 'To pack', help: 'Confirmed and in stock: Book courier sends it to Courier booked; Mark as packed (sending it yourself) to Packed' },
+  { value: 'to_pack', label: 'To pack', help: 'Confirmed and in stock: Book courier sends it to Courier booked; Mark as packed (sending it yourself) to Packed; Dispatched sends it straight out to In transit' },
   { value: 'to_ship', label: 'Packed', help: 'Packed without a courier (or the booking failed): book one, or press Dispatched when it leaves' },
   { value: 'courier_booked', label: 'Courier booked', help: 'Booked, waiting for pickup: press Dispatched when the courier takes it (the courier sync also moves it when the courier reports it picked up)' },
   { value: 'in_transit', label: 'In transit', help: 'With the courier until delivered: mark delivered, or the courier sync updates it on its own (every 30 minutes)' },
   { value: 'delivered', label: 'Delivered', help: "Delivered: settle each with what the courier actually charged. Charges the courier stated when booking settle on their own" },
-  { value: 'returning', label: 'Coming back', help: 'Refused or returned: receive the parcel when it arrives, and settle the return charge' },
+  { value: 'returning', label: 'Coming back', help: 'Refused at the door, or goods a customer is returning or exchanging: mark each received when it arrives, and settle the return charge' },
   { value: 'settled', label: 'Settled', help: "Done: delivered or returned, with the courier's actual charge recorded" },
 ] as const;
 // Tabs that only show while they hold orders (or are open).

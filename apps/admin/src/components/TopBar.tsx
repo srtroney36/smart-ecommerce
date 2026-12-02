@@ -1,69 +1,34 @@
-// The bar across the top of every screen: where you are (breadcrumbs) and, on phones, the menu button.
-// Pages with a name only they know (an order number, a product title) set the last crumb with useCrumb().
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
-import { Link, useLocation } from 'react-router-dom';
-import { clsx } from './ui.tsx';
+// The dark bar across the top of every page, joined to the sidebar: where you are, in bold (breadcrumbs without
+// Home), then the page's own controls (pages put them there with <TopBarSlot>). On phones it also holds the menu.
+import { Link } from 'react-router-dom';
+import { useCrumbs, useSetSlot } from './pageChrome.tsx';
 
-const SECTIONS: Record<string, string> = {
-  orders: 'Orders', inbox: 'Inbox', products: 'Products', inventory: 'Stock', customers: 'Customers', promotions: 'Promotions',
-  content: 'Website', insights: 'Reports', accounting: 'Accounting', ai: 'AI agent', settings: 'Settings',
-};
-const SUBPAGES: Record<string, Record<string, string>> = {
-  orders: { new: 'New order' },
-  products: { taxonomy: 'Categories & brands', new: 'New product' },
-};
-const DETAIL: Record<string, string> = { orders: 'Order', products: 'Product', customers: 'Customer', inbox: 'Conversation' };
-
-// Two contexts: the setter never changes, so pages calling useCrumb don't re-render when the name changes.
-const SetCrumb = createContext<(label: string | null) => void>(() => {});
-const Crumb = createContext<string | null>(null);
-
-export function CrumbProvider({ children }: { children: ReactNode }) {
-  const [crumb, setCrumb] = useState<string | null>(null);
-  return <SetCrumb.Provider value={setCrumb}><Crumb.Provider value={crumb}>{children}</Crumb.Provider></SetCrumb.Provider>;
-}
-
-// Name the current page's last breadcrumb (e.g. "#1042" or a product's title) while it is on screen.
-export function useCrumb(label: string | null | undefined) {
-  const set = useContext(SetCrumb);
-  useEffect(() => {
-    if (!label) return;
-    set(label);
-    return () => set(null);
-  }, [label, set]);
-}
-
-function crumbsFor(path: string, named: string | null) {
-  const [section, sub] = path.split('/').filter(Boolean);
-  const out: { label: string; to?: string }[] = [{ label: 'Home', to: '/' }];
-  if (!section || !SECTIONS[section]) return out;
-  out.push({ label: SECTIONS[section], to: `/${section}` });
-  if (sub) out.push({ label: SUBPAGES[section]?.[sub] ?? named ?? DETAIL[section] ?? sub });
-  return out;
-}
+export { CrumbProvider, TopBarSlot, useCrumb } from './pageChrome.tsx';
 
 export function TopBar({ onMenu }: { onMenu: () => void }) {
-  const loc = useLocation();
-  const crumbs = crumbsFor(loc.pathname, useContext(Crumb));
+  const crumbs = useCrumbs();
+  const setSlot = useSetSlot();
   return (
-    <header className="no-print sticky top-0 z-20 flex h-11 shrink-0 items-center gap-3 border-b border-line bg-white/90 px-4 backdrop-blur md:px-6">
-      <button onClick={onMenu} className="rounded-lg p-1.5 text-ink-soft hover:bg-slate-100 md:hidden" aria-label="Menu">☰</button>
-      <nav aria-label="Breadcrumb" className="min-w-0 flex-1">
-        <ol className="flex min-w-0 items-center gap-1.5 text-[13px]">
+    <header className="no-print flex min-h-[52px] shrink-0 flex-wrap items-center gap-x-4 gap-y-2 bg-[#151517] px-4 py-2 text-white md:px-6">
+      <button onClick={onMenu} className="rounded-lg p-1.5 text-zinc-300 hover:bg-white/10 md:hidden" aria-label="Menu">☰</button>
+      <nav aria-label="Breadcrumb" className="min-w-0 shrink-0">
+        <ol className="flex min-w-0 items-center gap-2 text-[17px] tracking-tight">
           {crumbs.map((c, i) => {
             const last = i === crumbs.length - 1;
             return (
-              // On phones only the last two crumbs fit: drop "Home" when there are three.
-              <li key={i} className={clsx('flex min-w-0 items-center gap-1.5', i === 0 && crumbs.length > 2 && 'max-sm:hidden')}>
-                {i > 0 && <span className={clsx('text-ink-faint', i === 1 && crumbs.length > 2 && 'max-sm:hidden')} aria-hidden>/</span>}
+              <li key={i} className="flex min-w-0 items-center gap-2">
+                {i > 0 && <span className="text-zinc-600" aria-hidden>/</span>}
                 {last || !c.to
-                  ? <span className="truncate font-semibold text-ink" aria-current="page">{c.label}</span>
-                  : <Link to={c.to} className="truncate text-ink-mute transition hover:text-ink">{c.label}</Link>}
+                  ? <span className="truncate font-bold text-zinc-100" aria-current="page">{c.label}</span>
+                  : <Link to={c.to} className="truncate font-semibold text-zinc-500 transition hover:text-zinc-200">{c.label}</Link>}
               </li>
             );
           })}
         </ol>
       </nav>
+      {/* The page's own controls land here. Ordinary (outlined) buttons take a dark style up here; the green ones stay green. */}
+      <div ref={setSlot} className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-x-2 gap-y-2
+        [&_button.border-line:hover]:bg-white/20 [&_button.border-line]:border-white/15 [&_button.border-line]:bg-white/10 [&_button.border-line]:text-white [&_button.border-line]:shadow-none" />
     </header>
   );
 }

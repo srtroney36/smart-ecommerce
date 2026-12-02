@@ -130,6 +130,58 @@ async function runOpenAi(ctx: Ctx, cfg: ProviderConfig, t: TurnInput): Promise<T
   throw new ModelError('too many tool steps');
 }
 
+// One structured answer, no tools: read some text and/or a pasted image (base64) into the given JSON Schema (the
+// subset structured outputs accept). Used to read an order confirmation into the New order form. Same providers and
+// fallback as the agent.
+export type ExtractInput = { system: string; text: string; image?: { data: string; media_type: string }; schema: Record<string, unknown> };
+async function extractAnthropic<T>(ctx: Ctx, cfg: ProviderConfig, x: ExtractInput): Promise<T> {
+  const client = new Anthropic({ apiKey: cfg.apiKey, baseURL: cfg.baseUrl, maxRetries: 1, timeout: 60_000, fetch: ctx.fetch });
+  const model = cfg.model || DEFAULT_MODELS.anthropic;
+  const content: Anthropic.Beta.BetaContentBlockParam[] = [
+    ...(x.image ? [{ type: 'image' as const, source: { type: 'base64' as const, media_type: x.image.media_type as 'image/jpeg', data: x.image.data } }] : []),
+    { type: 'text' as const, text: x.text },
+  ];
+  const res = await client.beta.messages.create({
+    model, max_tokens: 3000,
+    ...(FALLBACK_MODELS.test(model) ? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' as const } : {}),
+    system: x.system, messages: [{ role: 'user', content }],
+    output_config: { effort: 'low', format: { type: 'json_schema', schema: x.schema } },
+  });
+  if (res.stop_reason === 'refusal') throw new ModelError('the model declined');
+  if (res.stop_reason === 'max_tokens') throw new ModelError('the answer was cut off');
+  const text = res.content.filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === 'text').map((b) => b.text).join('');
+  try { return JSON.parse(text.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')) as T; } catch { throw new ModelError('the model did not answer in JSON'); }
+}
+async function extractOpenAi<T>(ctx: Ctx, cfg: ProviderConfig, x: ExtractInput): Promise<T> {
+  const base = (cfg.baseUrl || 'https://api.openai.com/v1').replace(/\/$/, '');
+  const res = await ctx.fetch(`${base}/chat/completions`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}) },
+    body: JSON.stringify({
+      model: cfg.model || DEFAULT_MODELS.openai, response_format: { type: 'json_object' }, temperature: 0,
+      messages: [
+        { role: 'system', content: `${x.system}\n\nAnswer with ONE JSON object matching this JSON Schema, and nothing else:\n${JSON.stringify(x.schema)}` },
+        { role: 'user', content: [{ type: 'text', text: x.text }, ...(x.image ? [{ type: 'image_url', image_url: { url: `data:${x.image.media_type};base64,${x.image.data}` } }] : [])] },
+      ],
+    }),
+  });
+  if (!res.ok) throw new ModelError(`provider answered HTTP ${res.status}`);
+  const j = await res.json() as { choices?: { message?: { content?: string } }[] };
+  try { return JSON.parse((j.choices?.[0]?.message?.content ?? '').trim().replace(/^```(?:json)?\s*|\s*```$/g, '')) as T; } catch { throw new ModelError('the model did not answer in JSON'); }
+}
+export async function extractJson<T>(ctx: Ctx, x: ExtractInput): Promise<T> {
+  const chain: ProviderConfig[] = [];
+  for (const c of [ctx.config.secrets.ai, ctx.config.secrets.aiFallback]) if (c && (c.apiKey || (c.provider === 'openai' && c.baseUrl))) chain.push(c);
+  if (!chain.length) throw new ModelError('no AI provider is configured (AI_API_KEY)');
+  let last: unknown;
+  for (const cfg of chain) {
+    try { return cfg.provider === 'anthropic' ? await extractAnthropic<T>(ctx, cfg, x) : await extractOpenAi<T>(ctx, cfg, x); } catch (e) {
+      last = e;
+      ctx.log.warn({ provider: cfg.provider, error: String((e as Error).message).slice(0, 300) }, 'ai extraction failed');
+    }
+  }
+  throw last instanceof Error ? last : new ModelError(String(last));
+}
+
 export async function runModelTurn(ctx: Ctx, t: TurnInput): Promise<TurnResult> {
   const chain: ProviderConfig[] = [];
   for (const c of [ctx.config.secrets.ai, ctx.config.secrets.aiFallback]) if (c && (c.apiKey || (c.provider === 'openai' && c.baseUrl))) chain.push(c);

@@ -18,8 +18,8 @@ export async function bookParcel(ctx: Ctx, parcelId: string, courier: string, ac
   if (!adapter.configured(ctx.config)) throw conflict('courier_not_configured', `${adapter.name}'s API keys are not set on the server`);
   const p = (await ctx.db.query<{ id: string; order_id: string; status: string; consignment_id: string | null; cod_amount: number | null; display_id: number;
     customer_name: string; customer_phone: string; customer_alt_phone: string | null; shipping_address: string; shipping_area: string | null; shipping_district: string; customer_note: string | null;
-    units: number; grams: number | null; titles: string }>(
-    `SELECT f.id, f.order_id, f.status, f.consignment_id, f.cod_amount, o.display_id, o.customer_name, o.customer_phone, o.customer_alt_phone, o.shipping_address, o.shipping_area,
+    units: number; grams: number | null; titles: string; on_hold: boolean; order_status: string }>(
+    `SELECT f.id, f.order_id, f.status, f.consignment_id, f.cod_amount, o.display_id, o.on_hold, o.status AS order_status, o.customer_name, o.customer_phone, o.customer_alt_phone, o.shipping_address, o.shipping_area,
        o.shipping_district, o.customer_note,
        (SELECT COALESCE(sum(fi.quantity), 0)::int FROM fulfillment_items fi WHERE fi.fulfillment_id = f.id) AS units,
        (SELECT sum(fi.quantity * COALESCE(v.weight_grams, 0)) FROM fulfillment_items fi JOIN order_items i ON i.id = fi.order_item_id LEFT JOIN variants v ON v.id = i.variant_id WHERE fi.fulfillment_id = f.id) AS grams,
@@ -28,6 +28,8 @@ export async function bookParcel(ctx: Ctx, parcelId: string, courier: string, ac
   if (!p) throw notFound('No such parcel');
   if (p.status !== 'packed') throw conflict('not_packed', 'Only a packed parcel can be booked');
   if (p.consignment_id) throw conflict('already_booked', 'This parcel is already booked; cancel it at the courier and rebook');
+  if (p.on_hold) throw conflict('on_hold', 'The order is on hold: release the hold first');
+  if (p.order_status !== 'confirmed') throw conflict('not_open', `The order is ${p.order_status}`);
   let booked;
   try {
     booked = await adapter.book(ctx.config, {
@@ -62,7 +64,7 @@ export async function applyCourierStatus(ctx: Ctx, parcelId: string, state: Cour
   await ctx.db.query('UPDATE fulfillments SET courier_status = $2, courier_state = $3, last_synced_at = now() WHERE id = $1', [parcelId, rawStatus, state]);
   if (state === p.courier_state && state !== 'unknown') return;
   const act = async (a: Parameters<typeof parcelAction>[2], b = {}) =>
-    runOrderTx(ctx, (tx, emit) => parcelAction(tx, parcelId, a, b, COURIER_ACTOR, emit)).catch((e) => ctx.log.warn({ parcel: parcelId, action: a, error: String(e?.message ?? e) }, 'courier status not applied'));
+    runOrderTx(ctx, (tx, emit) => parcelAction(tx, parcelId, a, { ...b, by_courier: true }, COURIER_ACTOR, emit)).catch((e) => ctx.log.warn({ parcel: parcelId, action: a, error: String(e?.message ?? e) }, 'courier status not applied'));
   const flag = async (note: string) =>
     runOrderTx(ctx, async (tx, emit) => {
       await tx.query('UPDATE fulfillments SET issue = $2 WHERE id = $1', [parcelId, note]);

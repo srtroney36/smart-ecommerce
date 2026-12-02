@@ -51,6 +51,7 @@ export const OrderSettings = z.object({
     { key: 'payment_issue', name: 'Payment to check' },
     { key: 'courier_issue', name: 'Courier issue' },
     { key: 'wrong_item', name: 'Wrong or damaged item' },
+    { key: 'customer_return', name: 'Customer wants to return' },
     { key: 'customer_delay', name: 'Customer asked to wait' },
     { key: 'follow_up', name: 'Follow up' },
     { key: 'other', name: 'Other' },

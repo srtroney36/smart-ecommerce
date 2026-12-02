@@ -178,3 +178,29 @@ describe('Meta webhook and the inbox', () => {
     assert.equal(r.json().error, 'window_closed');
   });
 });
+
+describe('paste to fill with the AI', () => {
+  it('reads a screenshot into the form: the catalog id it picks, the number and district made right', async () => {
+    let seen: { system: string; messages: { content: { type: string; source?: { type: string } }[] }[]; output_config: { format: { type: string } } } | null = null;
+    t.routes.unshift(async (url, init) => {
+      if (!url.startsWith('https://api.anthropic.com/v1/messages')) return null;
+      const b = JSON.parse(String(init.body));
+      if (typeof b.system !== 'string' || !b.system.includes('order confirmation')) return null;
+      seen = b;
+      const out = { name: 'Nadia Islam', phone: '+8801712-345678', alt_phone: '', address: 'House 4, Road 2, Banani', area: 'Banani', district: 'dhaka',
+        items: [{ variant_id: variantId, title: 'Clay Vase', quantity: 2, unit_price: 0 }, { variant_id: '', title: 'Brass Candle', quantity: 1, unit_price: 0 }],
+        delivery_charge: 60, discount: 0, advance_amount: 0, advance_method: '', advance_reference: '', note: '' };
+      return json(200, { id: 'msg_paste', type: 'message', role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'end_turn',
+        usage: { input_tokens: 10, output_tokens: 10 }, content: [{ type: 'text', text: JSON.stringify(out) }] });
+    });
+    type Fill = { customer: { name: string; phone: string }; shipping: { district: string }; items: { variant_id: string; quantity: number; unit_price: number }[]; unmatched: string[]; delivery_charge: number };
+    const r = body<{ fill: Fill; via: string }>(await t.admin('POST', '/admin/orders/read-paste', { image: { data: 'aGVsbG8=', media_type: 'image/png' } }));
+    assert.equal(r.via, 'ai');
+    assert.deepEqual([r.fill.customer.name, r.fill.customer.phone, r.fill.shipping.district, r.fill.delivery_charge], ['Nadia Islam', '01712345678', 'Dhaka', 60]);
+    assert.deepEqual(r.fill.items.map((i) => [i.variant_id, i.quantity, i.unit_price]), [[variantId, 2, 850]]);
+    assert.deepEqual(r.fill.unmatched, ['Brass Candle']);
+    // The picture went as an image, and the answer was asked for in the schema.
+    assert.equal(seen!.messages[0].content[0].source?.type, 'base64');
+    assert.equal(seen!.output_config.format.type, 'json_schema');
+  });
+});

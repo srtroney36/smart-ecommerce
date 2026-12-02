@@ -344,6 +344,58 @@ describe('website order to delivered', () => {
     assert.match(bulk.results[0].message ?? '', /SMS not set up/);
   });
 
+  it('edits an order as a whole: items, kind, charges, customer and addresses; the money parts until it is packed', async () => {
+    const a = (await seedProduct(t, { title: 'Jute Mat', price: 800, stock: 5 })).variants[0].id;
+    const cup = (await seedProduct(t, { title: 'Clay Cup', price: 300, stock: 1 })).variants[0].id;
+    type D = {
+      order: { id: string; status: string; order_type: string; subtotal: number; shipping_total: number; discount_total: number; total: number; customer_id: string;
+        shipping_address: string; items: { allocated: boolean }[]; events: { kind: string; data: Record<string, unknown> }[] };
+      edit_locks: { items: string | null; details: string | null }; changed: string[];
+    };
+    const o = body<D>(await t.admin('POST', '/admin/orders', { source: 'facebook', customer: { name: 'Nadia', phone: '01766000111' },
+      shipping: { address: 'Dhanmondi 27', district: 'Dhaka' }, items: [{ variant_id: a, quantity: 1 }], shipping_total: 100 })).order;
+    const now = { source: 'facebook', customer: { name: 'Nadia', phone: '01766000111' }, shipping: { address: 'Dhanmondi 27', district: 'Dhaka' },
+      items: [{ variant_id: a, quantity: 1, unit_price: 800 }] as Record<string, unknown>[], shipping_total: 100, discount_total: 0, order_type: null as string | null };
+    const update = async (patch: Partial<typeof now>) => { Object.assign(now, patch); return t.admin('POST', `/admin/orders/${o.id}/update`, now); };
+
+    // Sent back as it is: nothing written, nothing logged.
+    assert.deepEqual(body<D>(await update({})).changed, []);
+
+    // Confirmed: the customer, items and charges change in one go, logged once; the kind follows the items; stock follows too.
+    let d = body<D>(await update({ customer: { name: 'Nadia Islam', phone: '01766000111' }, shipping_total: 150, discount_total: 100,
+      items: [{ variant_id: a, quantity: 2, unit_price: 750 }, { title: 'Gift wrap', quantity: 1, unit_price: 50 }] }));
+    assert.deepEqual(d.changed, ['customer_name', 'items', 'order_type', 'shipping_total', 'discount_total']);
+    assert.deepEqual([d.order.order_type, Number(d.order.subtotal), Number(d.order.total), d.order.status], ['mixed', 1550, 1600, 'confirmed']);
+    assert.equal((await variantStock(a)).stock_reserved, 2);
+    const last = d.order.events.at(-1)!;
+    assert.deepEqual([last.kind, last.data.total_from, last.data.total_to], ['edited', 900, 1600]);
+
+    // A line the shelf can't cover: taken unallocated, and the order goes back to "to confirm"; the old stock goes back.
+    d = body<D>(await update({ items: [{ variant_id: cup, quantity: 2, unit_price: 300 }] }));
+    assert.deepEqual([d.order.order_type, d.order.status, d.order.items[0].allocated], ['ready_stock', 'pending', false]);
+    assert.equal((await variantStock(a)).stock_reserved, 0);
+
+    // Staff make it a pre-order: made, not taken off the shelf.
+    d = body<D>(await update({ order_type: 'pre_order' }));
+    assert.deepEqual([d.changed, d.order.order_type], [['order_type'], 'pre_order']);
+
+    // A new number is another customer.
+    d = body<D>(await update({ order_type: null, items: [{ variant_id: a, quantity: 1, unit_price: 800 }], customer: { name: 'Nadia Islam', phone: '01766000222' } }));
+    assert.notEqual(d.order.customer_id, o.customer_id);
+    assert.equal((await t.admin('POST', `/admin/orders/${o.id}/update`, { ...now, customer: { name: 'X', phone: '123' } })).json().error, 'invalid_phone');
+
+    // Packed: the items and charges are locked (and say why); the address can still be fixed.
+    await t.admin('POST', `/admin/orders/${o.id}/confirm`);
+    await t.admin('POST', `/admin/orders/${o.id}/parcels`, {});
+    d = body<D>(await t.admin('GET', `/admin/orders/${o.id}`));
+    assert.match(d.edit_locks.items ?? '', /packed/i);
+    assert.equal(d.edit_locks.details, null);
+    const locked = await update({ items: [{ variant_id: a, quantity: 3, unit_price: 800 }] });
+    assert.deepEqual([locked.statusCode, locked.json().error], [409, 'items_locked']);
+    d = body<D>(await update({ items: [{ variant_id: a, quantity: 1, unit_price: 800 }], shipping: { address: 'Dhanmondi 27, Flat 4B', district: 'Dhaka' } }));
+    assert.deepEqual([d.changed, d.order.shipping_address], [['shipping_address'], 'Dhanmondi 27, Flat 4B']);
+  });
+
   it('flagged orders wait in their own stage until resolved: back to work, cancelled, deleted, or delivered directly', async () => {
     const p = await seedProduct(t, { title: 'Clay Lantern', price: 1200, cost: 500, stock: 10 });
     const v = p.variants[0].id;
@@ -355,11 +407,14 @@ describe('website order to delivered', () => {
     const get = async (id: string) => body<D>(await t.admin('GET', `/admin/orders/${id}`));
     const resolve = (id: string, b: Record<string, unknown>) => t.admin('POST', `/admin/orders/${id}/resolve`, b);
 
-    // Flagged: its own stage; resolved back to work, it is where it was (to pack).
+    // Flagged: it keeps its stage (to pack) and is in Issues (and the older stage=flagged link); back to work just
+    // clears the flag.
     const a = await take();
     await flag(a);
-    assert.equal((await get(a)).order.stage, 'flagged');
+    assert.equal((await get(a)).order.stage, 'to_pack');
     assert.deepEqual(body<{ orders: { id: string }[] }>(await t.admin('GET', '/admin/orders?stage=flagged')).orders.map((o) => o.id).includes(a), true);
+    assert.deepEqual(body<{ orders: { id: string }[] }>(await t.admin('GET', '/admin/orders?issue=open&limit=200')).orders.map((o) => o.id).includes(a), true);
+    assert.deepEqual(body<{ orders: { id: string }[] }>(await t.admin('GET', '/admin/orders?stage=to_pack&limit=200')).orders.map((o) => o.id).includes(a), true);
     body(await resolve(a, { outcome: 'return', note: 'Customer called back' }));
     assert.equal((await get(a)).order.stage, 'to_pack');
 
@@ -393,6 +448,304 @@ describe('website order to delivered', () => {
     await t.admin('POST', `/admin/parcels/${parcel}/mark_returning`, { reason: 'Refused' });
     assert.equal(body<{ ok: number }>(await t.admin('POST', '/admin/orders/bulk', { action: 'receive_return', then: 'cancel', ids: [r] })).ok, 1);
     assert.equal((await get(r)).order.status, 'cancelled');
+  });
+
+  it('returns and exchanges from a flag: refused at the door, denied, wrong item, damaged, unwanted, compensation; delivered orders can be corrected', async () => {
+    const vase = (await seedProduct(t, { title: 'Glazed Vase', price: 1000, cost: 400, stock: 20 })).variants[0].id;
+    const bowl = (await seedProduct(t, { title: 'Glazed Bowl', price: 600, cost: 200, stock: 20 })).variants[0].id;
+    type D = {
+      order: { id: string; display_id: number; stage: string; status: string; payment_status: string; total: number; kept_amount: number; customer_id: string; replaced_by_order_id: string | null;
+        items: { id: string; variant_id: string; quantity: number; delivered_quantity: number; returned_quantity: number }[];
+        returns: { id: string; status: string; kind: string; write_off: boolean; damaged: boolean; refund_amount: number; replacement_display_id: number | null }[];
+        flags: { status: string; resolution_note: string | null }[] };
+      money: { refundable: number }; edit_locks: { items: string | null; correction: boolean };
+    };
+    const get = async (id: string) => body<D>(await t.admin('GET', `/admin/orders/${id}`));
+    const resolve = (id: string, b: Record<string, unknown>) => t.admin('POST', `/admin/orders/${id}/resolve`, b);
+    // An order out with the courier (or delivered, COD collected).
+    const out = async (deliver: boolean, phone = '01766000444') => {
+      const id = body<{ order: { id: string } }>(await t.admin('POST', '/admin/orders', { source: 'facebook', customer: { name: 'Tania', phone },
+        shipping: { address: 'Uttara 7', district: 'Dhaka' }, items: [{ variant_id: vase, quantity: 1 }, { variant_id: bowl, quantity: 2 }], shipping_total: 100 })).order.id;
+      const parcel = body<{ order: { parcels: { id: string }[] } }>(await t.admin('POST', `/admin/orders/${id}/parcels`, {})).order.parcels[0].id;
+      await t.admin('POST', `/admin/parcels/${parcel}/ship`, {});
+      if (deliver) await t.admin('POST', `/admin/parcels/${parcel}/deliver`, {});
+      return { id, parcel };
+    };
+
+    // The new flag type is offered, and a completed order with a flag needs action in Issues.
+    const types = body<{ orders: { flag_types: { key: string }[] } }>(await t.admin('GET', '/admin/settings/orders')).orders.flag_types.map((x) => x.key);
+    assert.ok(types.includes('customer_return'));
+    const w = await out(true);
+    assert.equal((await get(w.id)).order.status, 'completed');
+    await t.admin('POST', `/admin/orders/${w.id}/flags`, { type: 'customer_return', note: 'Wants the bowls back' });
+    assert.ok(body<{ orders: { id: string }[] }>(await t.admin('GET', '/admin/orders?issue=open&limit=200')).orders.some((o) => o.id === w.id));
+
+    // Refused at the door, paying the delivery charge: it comes back; received, the stock returns and the order is
+    // cancelled, the ৳100 kept (not owed back).
+    const r = await out(false);
+    const vaseBefore = (await variantStock(vase)).stock_on_hand;
+    await t.admin('POST', `/admin/orders/${r.id}/flags`, { type: 'courier_issue' });
+    body(await resolve(r.id, { outcome: 'send_back', reason: 'refused', paid: { amount: 100, method: 'cod' } }));
+    let d = await get(r.id);
+    assert.deepEqual([d.order.stage, Number(d.order.kept_amount), d.order.flags[0].status], ['returning', 100, 'resolved']);
+    await t.admin('POST', `/admin/parcels/${r.parcel}/receive_return`, { then: 'cancel' });
+    d = await get(r.id);
+    assert.deepEqual([d.order.status, d.order.payment_status, d.money.refundable], ['cancelled', 'paid', 0]);
+    assert.equal((await variantStock(vase)).stock_on_hand, vaseBefore + 1);
+
+    // Denies ordering: back it comes, nothing paid, and the number is blocked from website orders.
+    const f = await out(false, '01766000555');
+    body(await resolve(f.id, { outcome: 'send_back', reason: 'denied', block: true }));
+    d = await get(f.id);
+    assert.equal(d.order.stage, 'returning');
+    assert.equal((await t.ctx.db.query<{ is_blocked: boolean }>('SELECT is_blocked FROM customers WHERE id = $1', [d.order.customer_id])).rows[0].is_blocked, true);
+
+    // Wrong item sent: it comes back, the right one goes out free as a linked replacement; the order waits in Coming
+    // back until the wrong one arrives.
+    const x = await out(true);
+    const xi = (await get(x.id)).order.items;
+    const ex = body<D>(await resolve(x.id, { outcome: 'take_back', kind: 'wrong_item', items: [{ order_item_id: xi[0].id, quantity: 1 }], remedy: 'replace',
+      replacement: { items: [{ variant_id: vase, quantity: 1 }], free: true, delivery_charge: 0 } })).order;
+    assert.equal(ex.stage, 'returning');
+    assert.equal(ex.returns[0].kind, 'wrong_item');
+    const repl = (await get(ex.replaced_by_order_id!)).order;
+    assert.deepEqual([Number(repl.total), repl.stage, ex.returns[0].replacement_display_id], [0, 'to_pack', repl.display_id]);
+    const back = body<D>(await t.admin('POST', `/admin/returns/${ex.returns[0].id}/receive`, { damaged: false })).order;
+    assert.deepEqual([back.stage, back.items[0].returned_quantity], ['delivered', 1]); // no longer coming back
+
+    // Damaged: comes back written off, the refund paid once it's back.
+    const g = await out(true);
+    const gi = (await get(g.id)).order.items;
+    const bowlBefore = (await variantStock(bowl)).stock_on_hand;
+    let gd = body<D>(await resolve(g.id, { outcome: 'take_back', kind: 'damaged', items: [{ order_item_id: gi[1].id, quantity: 1 }], write_off: true,
+      remedy: 'refund', refund: { amount: 600, method: 'bkash', when: 'on_receipt' } })).order;
+    assert.deepEqual([gd.returns[0].write_off, Number(gd.returns[0].refund_amount)], [true, 600]);
+    gd = body<D>(await t.admin('POST', `/admin/returns/${gd.returns[0].id}/receive`, { damaged: true })).order;
+    const gm = await get(g.id);
+    assert.deepEqual([gd.returns[0].damaged, gm.money.refundable], [true, Number(gm.order.total) - 600]);
+    assert.equal((await variantStock(bowl)).stock_on_hand, bowlBefore); // came back, written off
+
+    // The customer returns the bowls (the flag from before): refunded now, resolved.
+    const wi = (await get(w.id)).order.items;
+    body(await resolve(w.id, { outcome: 'take_back', kind: 'unwanted', items: [{ order_item_id: wi[1].id, quantity: 2 }], received: true,
+      remedy: 'refund', refund: { amount: 1200, method: 'cash', when: 'now' } }));
+    d = await get(w.id);
+    assert.deepEqual([d.order.items[1].returned_quantity, d.order.flags[0].status, d.money.refundable], [2, 'resolved', Number(d.order.total) - 1200]);
+
+    // At the door, one of the two bowls damaged: they keep the vase and the good bowl (paying the courier ৳1,700 with
+    // the delivery), the damaged bowl comes back and its replacement goes out charged (it was never paid for); what
+    // they didn't pay for on this order is let go.
+    const dd = await out(false, '01766000666');
+    const ddi = (await get(dd.id)).order.items;
+    const de = body<D>(await resolve(dd.id, { outcome: 'take_back', kind: 'damaged', at_door: { collected: 1700 }, items: [{ order_item_id: ddi[1].id, quantity: 1 }],
+      write_off: true, replacement: { items: [{ variant_id: bowl, quantity: 1, unit_price: 600 }], free: false, delivery_charge: 0 }, waive: 600 })).order;
+    const dm = await get(dd.id);
+    assert.deepEqual([de.stage, de.returns[0].kind, dm.money.refundable, Number(dm.order.total)], ['returning', 'damaged', 1700, 1700]);
+    assert.equal(Number((await get(de.replaced_by_order_id!)).order.total), 600);
+
+    // Wants an exchange: the vase for another colour (the bowl, here), paying the difference.
+    const ee = await out(true, '01766000777');
+    const eei = (await get(ee.id)).order.items;
+    const ex2 = body<D>(await resolve(ee.id, { outcome: 'take_back', kind: 'exchange', items: [{ order_item_id: eei[1].id, quantity: 1 }],
+      replacement: { items: [{ variant_id: vase, quantity: 1, unit_price: 400 }], free: false, delivery_charge: 100 } })).order;
+    assert.equal(ex2.returns[0].kind, 'exchange');
+    assert.equal(Number((await get(ex2.replaced_by_order_id!)).order.total), 500);
+
+    // Compensation: they keep it, ৳200 back.
+    const c = await out(true);
+    body(await resolve(c.id, { outcome: 'compensate', amount: 200, method: 'bkash' }));
+    assert.equal((await get(c.id)).money.refundable, Number((await get(c.id)).order.total) - 200);
+
+    // A delivered order entered with the wrong item is corrected: the recorded vase goes back on the shelf, the bowl
+    // that really went comes off it; the parcel stays delivered.
+    const k = await out(true);
+    const kd = await get(k.id);
+    assert.deepEqual([kd.edit_locks.items, kd.edit_locks.correction], [null, true]);
+    const [v0, b0] = [(await variantStock(vase)).stock_on_hand, (await variantStock(bowl)).stock_on_hand];
+    const fixed = body<D & { changed: string[] }>(await t.admin('POST', `/admin/orders/${k.id}/update`, { source: 'facebook', customer: { name: 'Tania', phone: '01766000444' },
+      shipping: { address: 'Uttara 7', district: 'Dhaka' }, items: [{ variant_id: bowl, quantity: 3, unit_price: 600 }], shipping_total: 100, discount_total: 0 }));
+    assert.deepEqual(fixed.changed, ['items']);
+    assert.deepEqual([(await variantStock(vase)).stock_on_hand, (await variantStock(bowl)).stock_on_hand], [v0 + 1, b0 - 1]);
+    assert.deepEqual([fixed.order.items[0].delivered_quantity, Number(fixed.order.total)], [3, 1900]);
+    // Not while it's with the courier.
+    const s2 = await out(false);
+    assert.match((await get(s2.id)).edit_locks.items ?? '', /courier/);
+
+    // The Issues view: what needs action (the denied parcel still coming back), and the logs with their latest event.
+    type L = { orders: { id: string; issue_event: { kind: string } | null }[] };
+    const issue = async (i: string) => body<L>(await t.admin('GET', `/admin/orders?issue=${i}&limit=200`)).orders;
+    assert.ok((await issue('open')).some((o) => o.id === f.id));
+    // Back with us but its return charge not settled yet: still needs action; settled, it leaves.
+    assert.ok((await issue('open')).some((o) => o.id === r.id));
+    await t.admin('POST', `/admin/orders/${r.id}/settle`, {});
+    assert.ok(!(await issue('open')).some((o) => o.id === r.id));
+    const ret = (await issue('returns')).find((o) => o.id === r.id);
+    assert.equal(ret?.issue_event?.kind, 'return_received');
+    assert.ok((await issue('cancelled')).some((o) => o.id === r.id));
+    assert.ok((await issue('exchanges')).some((o) => o.id === x.id));
+    assert.equal((await issue('resolved')).find((o) => o.id === w.id)?.issue_event?.kind, 'flag_resolved');
+    const counts = body<{ issues: Record<string, number> }>(await t.admin('GET', '/admin/orders/processing'));
+    assert.ok(counts.issues.open >= 1 && counts.issues.exchanges >= 1);
+  });
+
+  it('dispatched straight from to pack: packed (own delivery) and sent out in one step', async () => {
+    const v = (await seedProduct(t, { title: 'Cane Basket', stock: 5 })).variants[0].id;
+    const o = body<{ order: { id: string } }>(await t.admin('POST', '/admin/orders', { source: 'phone', customer: { name: 'Lima', phone: '01755000999' },
+      shipping: { address: 'Mohammadpur', district: 'Dhaka' }, items: [{ variant_id: v, quantity: 2 }] })).order.id;
+    assert.equal(body<{ ok: number }>(await t.admin('POST', '/admin/orders/bulk', { action: 'ship', ids: [o] })).ok, 1);
+    const d = body<{ order: { stage: string; parcels: { status: string; courier: string }[] } }>(await t.admin('GET', `/admin/orders/${o}`)).order;
+    assert.deepEqual([d.stage, d.parcels.map((p) => [p.status, p.courier])], ['in_transit', [['shipped', 'manual']]]);
+    assert.equal((await variantStock(v)).stock_on_hand, 3);
+  });
+
+  it('a hold needs a reason; delivery timing: early, later from a day, or on a set day', async () => {
+    const v = (await seedProduct(t, { title: 'Reed Mat', stock: 5 })).variants[0].id;
+    type D = { order: { id: string; on_hold: boolean; hold_reason: string | null; delivery_timing: string | null; delivery_date: string | null } };
+    const o = body<D>(await t.admin('POST', '/admin/orders', { source: 'phone', customer: { name: 'Mou', phone: '01755000888' }, shipping: { address: 'Banani', district: 'Dhaka' },
+      items: [{ variant_id: v, quantity: 1 }], delivery_timing: 'on_date', delivery_date: '2026-12-12' })).order;
+    assert.deepEqual([o.delivery_timing, o.delivery_date], ['on_date', '2026-12-12']);
+    assert.equal((await t.admin('POST', `/admin/orders/${o.id}/hold`, { hold: true })).json().error, 'reason_required');
+    assert.equal(body<{ results: { error?: string }[] }>(await t.admin('POST', '/admin/orders/bulk', { action: 'hold', ids: [o.id] })).results[0].error, 'reason_required');
+    const held = body<D>(await t.admin('POST', `/admin/orders/${o.id}/hold`, { hold: true, reason: 'Customer travelling' })).order;
+    assert.deepEqual([held.on_hold, held.hold_reason], [true, 'Customer travelling']);
+    assert.equal((await t.admin('POST', `/admin/orders/${o.id}/delivery-timing`, { timing: 'on_date' })).json().error, 'date_required');
+    const early = body<D>(await t.admin('POST', `/admin/orders/${o.id}/delivery-timing`, { timing: 'early', date: '2026-12-20' })).order;
+    assert.deepEqual([early.delivery_timing, early.delivery_date], ['early', null]);
+    const later = body<D>(await t.admin('POST', `/admin/orders/${o.id}/delivery-timing`, { timing: 'later', date: '2026-12-20' })).order;
+    assert.deepEqual([later.delivery_timing, later.delivery_date], ['later', '2026-12-20']);
+    const listed = body<{ orders: { id: string; delivery_timing: string }[] }>(await t.admin('GET', '/admin/orders?limit=200')).orders.find((x) => x.id === o.id);
+    assert.equal(listed?.delivery_timing, 'later');
+    assert.equal(body<D>(await t.admin('POST', `/admin/orders/${o.id}/delivery-timing`, { timing: null })).order.delivery_timing, null);
+  });
+
+  it('issues: solved once nothing is left under way; flags and cancelling follow the order; a refusal keeps the advance', async () => {
+    const v = (await seedProduct(t, { title: 'Jute Rug', price: 900, stock: 20 })).variants[0].id;
+    type Solved = { type: string; note: string | null } | null;
+    type D = { order: { id: string; stage: string; status: string; payment_status: string; kept_amount: number; issue_solved: Solved; parcels: { id: string; actions: string[] }[];
+      flags: { status: string; resolution_note: string | null }[]; events: { kind: string; data: { note?: string } }[] }; actions: string[]; money: { refundable: number } };
+    const get = async (id: string) => body<D>(await t.admin('GET', `/admin/orders/${id}`));
+    const take = async (extra: Record<string, unknown> = {}) => body<D>(await t.admin('POST', '/admin/orders', { source: 'phone', customer: { name: 'Nila', phone: '01755000777' },
+      shipping: { address: 'Badda', district: 'Dhaka' }, items: [{ variant_id: v, quantity: 1 }], shipping_total: 100, ...extra })).order.id;
+    const flag = (id: string, type = 'customer_not_answering') => t.admin('POST', `/admin/orders/${id}/flags`, { type, note: 'No answer' });
+    const resolve = (id: string, b: Record<string, unknown>) => t.admin('POST', `/admin/orders/${id}/resolve`, b);
+    const listed = async (id: string) => body<{ orders: { id: string; issue_solved: Solved }[] }>(await t.admin('GET', '/admin/orders?limit=200')).orders.find((o) => o.id === id);
+
+    // Back to work: "Issue solved", on the order page and in the list.
+    const a = await take();
+    assert.equal((await get(a)).order.issue_solved, null);
+    await flag(a);
+    assert.equal((await listed(a))?.issue_solved, null); // flagged: not solved yet
+    body(await resolve(a, { outcome: 'return', note: 'Called back' }));
+    assert.equal((await get(a)).order.issue_solved?.note, 'Back to work: Called back');
+    assert.equal((await listed(a))?.issue_solved?.type, 'customer_not_answering');
+
+    // A return is solved once the goods are back, not while they're coming.
+    const r = await take();
+    const parcel = body<D>(await t.admin('POST', `/admin/orders/${r}/parcels`, {})).order.parcels[0].id;
+    await t.admin('POST', `/admin/parcels/${parcel}/ship`, {});
+    await t.admin('POST', `/admin/parcels/${parcel}/deliver`, {});
+    await flag(r, 'customer_return');
+    const item = body<{ order: { items: { id: string }[] } }>(await t.admin('GET', `/admin/orders/${r}`)).order.items[0].id;
+    body(await resolve(r, { outcome: 'take_back', kind: 'unwanted', items: [{ order_item_id: item, quantity: 1 }] }));
+    let d = await get(r);
+    assert.deepEqual([d.order.stage, d.order.issue_solved], ['returning', null]);
+    // Delivered goods can't be cancelled (or sent back as a refusal): they're taken back.
+    assert.equal(d.actions.includes('cancel'), false);
+    assert.equal((await t.admin('POST', `/admin/orders/${r}/cancel`, { refund_later: true })).statusCode, 409);
+    assert.equal((await resolve(r, { outcome: 'send_back', reason: 'refused' })).json().error, 'delivered');
+    const ret = body<{ order: { returns: { id: string }[] } }>(await t.admin('GET', `/admin/orders/${r}`)).order.returns[0].id;
+    await t.admin('POST', `/admin/returns/${ret}/receive`, { damaged: false });
+    assert.ok((await get(r)).order.issue_solved);
+
+    // Cancelled from the resolve center: the flag says so, on the timeline too; a cancelled order can't be flagged
+    // again, nor its flags reopened.
+    const c = await take();
+    await flag(c);
+    body(await resolve(c, { outcome: 'cancel', note: 'Fake order' }));
+    d = await get(c);
+    assert.equal(d.order.flags[0].resolution_note, 'Cancelled: Fake order');
+    assert.ok(d.order.events.some((e) => e.kind === 'flag_resolved' && e.data.note === 'Cancelled: Fake order'));
+    assert.equal((await flag(c)).json().error, 'cancelled');
+    const fid = (await t.ctx.db.query<{ id: string }>('SELECT id FROM order_flags WHERE order_id = $1', [c])).rows[0].id;
+    assert.equal((await t.admin('POST', `/admin/flags/${fid}`, { resolve: false })).json().error, 'cancelled');
+
+    // On hold: it can't be dispatched (the parcel's buttons say so too) until the hold is released.
+    const h = await take();
+    const hp = body<D>(await t.admin('POST', `/admin/orders/${h}/parcels`, {})).order.parcels[0].id;
+    const held = body<D>(await t.admin('POST', `/admin/orders/${h}/hold`, { hold: true, reason: 'Customer travelling' }));
+    assert.equal(held.order.parcels[0].actions.includes('ship'), false);
+    assert.equal((await t.admin('POST', `/admin/parcels/${hp}/ship`, {})).json().error, 'on_hold');
+    assert.equal(body<{ results: { error?: string }[] }>(await t.admin('POST', '/admin/orders/bulk', { action: 'ship', ids: [h] })).results[0].error, 'on_hold');
+    await t.admin('POST', `/admin/orders/${h}/hold`, { hold: false });
+    assert.equal((await t.admin('POST', `/admin/parcels/${hp}/ship`, {})).statusCode, 200);
+
+    // Refused at the door after paying the delivery charge up front: the advance is kept (nothing owed back) ...
+    const k = await take({ payment_method: 'cod', advance: { amount: 100, method: 'bkash' } });
+    const kp = body<D>(await t.admin('POST', `/admin/orders/${k}/parcels`, {})).order.parcels[0].id;
+    await t.admin('POST', `/admin/parcels/${kp}/ship`, {});
+    body(await resolve(k, { outcome: 'send_back', reason: 'refused' }));
+    await t.admin('POST', `/admin/parcels/${kp}/receive_return`, { then: 'cancel' });
+    d = await get(k);
+    assert.deepEqual([d.order.status, d.order.payment_status, d.money.refundable], ['cancelled', 'paid', 0]);
+    // ... unless they're to get it back.
+    const k2 = await take({ payment_method: 'cod', advance: { amount: 100, method: 'bkash' } });
+    const kp2 = body<D>(await t.admin('POST', `/admin/orders/${k2}/parcels`, {})).order.parcels[0].id;
+    await t.admin('POST', `/admin/parcels/${kp2}/ship`, {});
+    body(await resolve(k2, { outcome: 'send_back', reason: 'refused', keep_advance: false }));
+    await t.admin('POST', `/admin/parcels/${kp2}/receive_return`, { then: 'cancel' });
+    d = await get(k2);
+    assert.deepEqual([d.order.payment_status, d.money.refundable], ['refund_due', 100]);
+  });
+
+  it('paste to fill: a confirmation message is read into the form (English, Bangla, unlabelled); a screenshot needs the AI', async () => {
+    const mug = (await seedProduct(t, { title: 'Indigo Stoneware Mug', variants: [{ title: 'Small', price: 450, stock: 5 }, { title: 'Large', price: 550, stock: 5 }] })).variants;
+    const runner = (await seedProduct(t, { title: 'Block Print Table Runner', price: 1200, stock: 4 })).variants[0].id;
+    type Fill = { customer: { name: string | null; phone: string | null; alt_phone: string | null }; shipping: { address: string | null; area: string | null; district: string | null };
+      items: { variant_id: string; quantity: number; unit_price: number }[]; unmatched: string[]; customer_note: string | null; delivery_charge: number | null;
+      advance: { amount: number; method: string; reference: string | null } | null };
+    const read = async (text: string) => body<{ fill: Fill; via: string }>(await t.admin('POST', '/admin/orders/read-paste', { text }));
+
+    const en = await read(`Order confirmed ✅
+👤 Name: Sumaiya Rahman
+📞 Phone: 01711-500101
+Alt number: 01911500101
+🏠 Address: House 12, Road 5, Mohakhali DOHS
+District: Dhaka
+🛍 Product: Indigo Stoneware Mug (Large) x2, Block Print Table Runner
+Delivery charge: 80
+Advance: 200 bKash TrxID 9XK2LM4PQ1
+Note: Call before 6pm`);
+    assert.equal(en.via, 'rules');
+    assert.deepEqual(en.fill.customer, { name: 'Sumaiya Rahman', phone: '01711500101', alt_phone: '01911500101' });
+    assert.deepEqual([en.fill.shipping.address, en.fill.shipping.district, en.fill.shipping.area], ['House 12, Road 5, Mohakhali DOHS', 'Dhaka', 'Mohakhali DOHS']);
+    assert.deepEqual(en.fill.items.map((i) => [i.variant_id, i.quantity, i.unit_price]), [[mug.find((v) => v.title === 'Large')!.id, 2, 550], [runner, 1, 1200]]);
+    assert.deepEqual([en.fill.delivery_charge, en.fill.advance, en.fill.customer_note], [80, { amount: 200, method: 'bkash', reference: '9XK2LM4PQ1' }, 'Call before 6pm']);
+
+    const bn = await read(`নাম: রহিমা আক্তার
+মোবাইল: ০১৭১২৩৪৫৬০১
+ঠিকানা: বাসা ৭, রোড ২, মিরপুর ১০, ঢাকা
+প্রোডাক্ট: Indigo Stoneware Mug Small ২টি
+Silk Scarf`);
+    assert.deepEqual([bn.fill.customer.name, bn.fill.customer.phone, bn.fill.shipping.district, bn.fill.shipping.area], ['রহিমা আক্তার', '01712345601', 'Dhaka', 'Mirpur']);
+    assert.deepEqual(bn.fill.items.map((i) => [i.variant_id, i.quantity]), [[mug.find((v) => v.title === 'Small')!.id, 2]]);
+
+    // No labels at all: the number, the name beside it, the address line, the products named.
+    const plain = await read(`Tania Akter
+01766000444
+Flat 3B, Sector 7, Uttara, Dhaka
+2 x block print table runner`);
+    assert.deepEqual([plain.fill.customer.name, plain.fill.customer.phone, plain.fill.shipping.address, plain.fill.shipping.district],
+      ['Tania Akter', '01766000444', 'Flat 3B, Sector 7, Uttara, Dhaka', 'Dhaka']);
+    assert.deepEqual(plain.fill.items.map((i) => [i.variant_id, i.quantity]), [[runner, 2]]);
+    // An outside-Dhaka address: the district named in it.
+    assert.equal((await read('Name: Rafi\nPhone 01812345678\nAddress: Kazir Dewri, Chittagong')).fill.shipping.district, 'Chattogram');
+    // A product the shop doesn't have is said, not guessed.
+    assert.deepEqual((await read('Name: Rafi\nPhone: 01812345678\nProduct: Bamboo Lamp')).fill.unmatched, ['Bamboo Lamp']);
+    const mixed = await read('Name: Rafi\nPhone: 01812345678\nProduct: Block Print Table Runner x2, Bamboo Lamp');
+    assert.deepEqual([mixed.fill.items.map((i) => [i.variant_id, i.quantity]), mixed.fill.unmatched], [[[runner, 2]], ['Bamboo Lamp']]);
+
+    // A screenshot needs the AI (not configured here).
+    assert.equal((await t.admin('POST', '/admin/orders/read-paste', { image: { data: 'aGVsbG8=', media_type: 'image/png' } })).json().error, 'ai_not_configured');
   });
 
   it('bulk confirm reports one result per order', async () => {

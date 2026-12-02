@@ -1,11 +1,13 @@
 // The two ways to look at a list of orders: a list with aligned columns (a two-line row on narrower screens), or a
 // grid of cards. Both show the same things in the same order: who, what, where it stands, how much.
-import { useEffect, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { channelOf } from '../../components/status.tsx';
 import { clsx } from '../../components/ui.tsx';
-import { ago, label, taka, waited } from '../../lib/format.ts';
-import type { OrderCard } from './shared.tsx';
+import { ago, dateTime, label, taka, waited } from '../../lib/format.ts';
+import { describeEvent, STAGE_NAME } from './events.ts';
+import { TIMING_TONE, timingBadge } from './timing.ts';
+import type { IssueSolved, OrderCard } from './shared.tsx';
 
 // ---------------------------------------------------------------- the view switch (remembered on this computer)
 
@@ -16,15 +18,81 @@ export function useOrderView(): [View, (v: View) => void] {
   return [view, setView];
 }
 
-export function ViewSwitch({ value, onChange }: { value: View; onChange: (v: View) => void }) {
-  const btn = (v: View, title: string, icon: ReactNode) => (
-    <button type="button" title={title} aria-label={title} aria-pressed={value === v} onClick={() => onChange(v)}
-      className={clsx('flex w-6 items-center justify-center rounded-md transition', value === v ? 'bg-white text-ink shadow-sm' : 'text-ink-mute hover:text-ink')}>
-      {icon}
-    </button>
-  );
+// Card view's columns: 3, 4 or 5 across (clicking the grid button again cycles them). It starts at 4 on a laptop
+// and 5 on a big screen, and is remembered on this computer.
+export type CardCols = 3 | 4 | 5;
+export function useCardCols(): [CardCols, () => void] {
+  const [cols, setCols] = useState<CardCols>(() => {
+    const saved = Number(localStorage.getItem('orders.cardCols'));
+    return saved === 3 || saved === 4 || saved === 5 ? saved : window.innerWidth >= 1800 ? 5 : 4;
+  });
+  useEffect(() => { localStorage.setItem('orders.cardCols', String(cols)); }, [cols]);
+  return [cols, () => setCols((c) => (c === 5 ? 3 : ((c + 1) as CardCols)))];
+}
+
+// ---------------------------------------------------------------- which list columns show (remembered on this computer)
+
+export const OPTIONAL_COLUMNS: { key: string; label: string; only?: string }[] = [
+  { key: 'channel', label: 'Channel & taken by' }, { key: 'customer', label: 'Customer' }, { key: 'items', label: 'Items' }, { key: 'notes', label: 'Notes & badges' },
+  { key: 'consignment', label: 'Consignment', only: 'courier tabs' }, { key: 'status', label: 'Status', only: 'All tab' }, { key: 'amount', label: 'Amount' },
+];
+export function useColumns(): [Set<string>, (key: string) => void] {
+  const [hidden, setHidden] = useState<Set<string>>(() => {
+    try { const v = JSON.parse(localStorage.getItem('orders.hiddenColumns') ?? 'null'); return new Set(Array.isArray(v) ? v : ['channel', 'status']); } catch { return new Set(['channel', 'status']); }
+  });
+  useEffect(() => { localStorage.setItem('orders.hiddenColumns', JSON.stringify([...hidden])); }, [hidden]);
+  return [hidden, (key) => setHidden((h) => { const n = new Set(h); if (n.has(key)) n.delete(key); else n.add(key); return n; })];
+}
+
+// Always in the bar (so nothing shifts); greyed out in card view, where there are no columns.
+export function ColumnsMenu({ hidden, onToggle, stage, disabled }: { hidden: Set<string>; onToggle: (key: string) => void; stage: string; disabled?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: globalThis.MouseEvent) => { if (box.current && !box.current.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener('mousedown', close);
+    return () => document.removeEventListener('mousedown', close);
+  }, [open]);
+  const shown = OPTIONAL_COLUMNS.filter((c) => !hidden.has(c.key)).length;
   return (
-    <div role="group" aria-label="View" className="flex h-7 items-stretch gap-0.5 rounded-lg bg-slate-100 p-0.5">
+    <div ref={box} className="relative">
+      <button type="button" onClick={() => setOpen((v) => !v)} disabled={disabled} aria-expanded={open}
+        title={disabled ? 'Columns (in list view)' : 'Show or hide columns'} aria-label="Columns"
+        className={clsx('flex h-8 w-8 items-center justify-center rounded-lg transition disabled:cursor-not-allowed disabled:opacity-30', open ? 'bg-white/15 text-zinc-100' : 'text-zinc-400 enabled:hover:bg-white/10 enabled:hover:text-zinc-200')}>
+        <svg viewBox="0 0 20 20" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden><rect x="3" y="3.5" width="14" height="13" rx="2" /><path d="M8 3.5v13M12.5 3.5v13" /></svg>
+      </button>
+      {open && !disabled && (
+        <div className="absolute right-0 top-full z-30 mt-1.5 w-60 rounded-xl border border-line bg-white p-2 shadow-xl">
+          <div className="px-2 pb-1.5 pt-1 text-[11px] font-semibold uppercase tracking-wider text-ink-mute">Columns · {shown} of {OPTIONAL_COLUMNS.length}</div>
+          {OPTIONAL_COLUMNS.map((c) => (
+            <label key={c.key} className="flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm hover:bg-slate-50">
+              <input type="checkbox" className="h-4 w-4 accent-brand" checked={!hidden.has(c.key)} onChange={() => onToggle(c.key)} />
+              <span className="flex-1">{c.label}</span>
+              {c.only && <span className={clsx('text-[11px]', (c.key === 'status' ? stage === 'all' : ['courier_booked', 'in_transit', 'delivered', 'returning', 'settled'].includes(stage)) ? 'text-ink-faint' : 'text-amber-700')}>{c.only}</span>}
+            </label>
+          ))}
+          <div className="mt-1 border-t border-line px-2 pt-1.5 text-[11px] text-ink-faint">Order and Action always show.</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ViewSwitch({ value, onChange, cols, onCycle }: { value: View; onChange: (v: View) => void; cols?: CardCols; onCycle?: () => void }) {
+  const btn = (v: View, title: string, icon: ReactNode) => {
+    const cycling = v === 'cards' && value === 'cards' && !!onCycle;
+    return (
+      <button type="button" aria-label={title} aria-pressed={value === v} onClick={() => (cycling ? onCycle!() : onChange(v))}
+        title={v === 'cards' && cols ? (cycling ? `${cols} columns: click for ${cols === 5 ? 3 : cols + 1}` : `Card view (${cols} columns)`) : title}
+        className={clsx('relative flex w-7 items-center justify-center rounded-md transition', value === v ? 'bg-white/[0.14] text-zinc-100' : 'text-zinc-500 hover:text-zinc-200')}>
+        {icon}
+        {v === 'cards' && value === 'cards' && cols && <span className="absolute -right-1 -top-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-brand-lime px-0.5 text-[9px] font-bold leading-none text-brand-limeFg">{cols}</span>}
+      </button>
+    );
+  };
+  return (
+    <div role="group" aria-label="View" className="flex h-8 items-stretch gap-0.5 rounded-lg bg-white/[0.05] p-0.5">
       {btn('list', 'List view', <svg viewBox="0 0 20 20" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden><path d="M7 5h10M7 10h10M7 15h10M3 5h.01M3 10h.01M3 15h.01" /></svg>)}
       {btn('cards', 'Card view', <svg viewBox="0 0 20 20" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden><rect x="3" y="3" width="6" height="6" rx="1.2" /><rect x="11" y="3" width="6" height="6" rx="1.2" /><rect x="3" y="11" width="6" height="6" rx="1.2" /><rect x="11" y="11" width="6" height="6" rx="1.2" /></svg>)}
     </div>
@@ -121,16 +189,52 @@ function Waiting({ o }: { o: OrderCard }) {
   );
 }
 
-// The few things worth flagging on an order: its kind, who took it, holds, flags, missing stock.
-function Tags({ o }: { o: OrderCard }) {
-  const tags: [string, string][] = [];
-  if (o.order_type !== 'ready_stock') tags.push([label(o.order_type), 'bg-purple-50 text-purple-700']);
-  if (o.created_via === 'ai') tags.push(['✦ AI', 'bg-brand-soft text-brand-dark']);
-  if (o.on_hold) tags.push([`On hold${o.hold_reason ? `: ${o.hold_reason}` : ''}`, 'bg-orange-50 text-orange-700']);
-  if (o.unallocated > 0) tags.push([o.stock_in ? '◆ Stock in, allocate' : '◇ Waiting for stock', o.stock_in ? 'bg-[#EAF9D6] text-[#2F5B06]' : 'bg-amber-50 text-amber-800']);
-  for (const f of o.open_flags) tags.push([`⚑ ${label(f.type)}`, 'bg-red-50 text-red-700']);
-  if (!tags.length) return null;
-  return <span className="flex flex-wrap gap-1">{tags.map(([t, c], k) => <span key={k} title={t} className={clsx('max-w-[11rem] truncate rounded-md px-1.5 py-0.5 text-[11px] font-medium', c)}>{t}</span>)}</span>;
+// Notes & badges: what's special about an order, in words. Badges first (flags, on hold, coming back, an exchange,
+// stock, its kind, the AI), then the notes behind them (why it's on hold, what the flag says, the customer's note).
+const KIND_NAME: Record<string, string> = { pre_order: 'Pre-order', custom: 'Custom', mixed: 'Mixed' };
+const RETURN_WHY: Record<string, string> = { wrong_item: 'wrong product', damaged: 'damaged', unwanted: 'customer return', exchange: 'exchange' };
+type Badge = { text: string; cls: string; title?: string };
+// "Wrong item · Back to work: called back · by Rafi, 3 Dec 14:20"
+export const solvedTitle = (x: IssueSolved) => [label(x.type), x.note, [x.by && `by ${x.by}`, x.at && new Date(x.at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })].filter(Boolean).join(', ')].filter(Boolean).join(' · ');
+function badgesOf(o: OrderCard): Badge[] {
+  const b: Badge[] = [];
+  for (const f of o.open_flags) b.push({ text: `⚑ ${label(f.type)}`, cls: 'bg-red-100 text-red-700', title: f.follow_up_on ? `Follow up ${f.follow_up_on}` : undefined });
+  if (o.on_hold) b.push({ text: '⏸ On hold', cls: 'bg-red-600 text-white' });
+  if (o.issue_solved) b.push({ text: '✓ Issue solved', cls: 'bg-[#EAF9D6] text-[#2F5B06]', title: solvedTitle(o.issue_solved) });
+  const tb = o.status !== 'completed' && o.status !== 'cancelled' && !['delivered', 'settled', 'closed'].includes(o.stage) ? timingBadge(o.delivery_timing, o.delivery_date) : null;
+  if (tb) b.push({ text: tb.text, cls: TIMING_TONE[tb.tone], title: tb.title });
+  for (const r of o.open_returns ?? []) b.push({ text: `↩ Coming back · ${r.units}`, cls: 'bg-teal-50 text-teal-700', title: `${r.units} unit${r.units > 1 ? 's' : ''} coming back` });
+  if (o.replaces_display_id) b.push({ text: `⇄ Exchange for #${o.replaces_display_id}`, cls: 'bg-sky-50 text-sky-700' });
+  else if (o.replaced_by_display_id) b.push({ text: `⇄ Replacement #${o.replaced_by_display_id}`, cls: 'bg-sky-50 text-sky-700' });
+  if (o.unallocated > 0) b.push(o.stock_in ? { text: '◆ Stock in, allocate', cls: 'bg-[#EAF9D6] text-[#2F5B06]' } : { text: '◇ Needs stock', cls: 'bg-amber-50 text-amber-800' });
+  if (KIND_NAME[o.order_type]) b.push({ text: KIND_NAME[o.order_type], cls: 'bg-purple-50 text-purple-700' });
+  if (o.created_via === 'ai') b.push({ text: '✦ AI order', cls: 'bg-brand-soft text-brand-dark' });
+  return b;
+}
+// Red: on hold, or flagged and not resolved yet.
+const alarm = (o: OrderCard) => o.on_hold || (o.open_flags.length > 0 && o.status !== 'cancelled');
+function Notes({ o, empty = true }: { o: OrderCard; empty?: boolean }) {
+  const b = badgesOf(o);
+  const lines: { text: string; cls: string }[] = [];
+  if (o.on_hold && o.hold_reason) lines.push({ text: o.hold_reason, cls: 'font-medium text-red-700' });
+  for (const f of o.open_flags) if (f.note) lines.push({ text: `⚑ ${f.note}`, cls: 'text-red-700' });
+  if (o.open_flags.length && o.status !== 'cancelled') lines.push({ text: '→ Resolve it (it\'s waiting in Issues)', cls: 'font-semibold text-red-700' });
+  if (o.issue_solved) lines.push({ text: `✓ ${label(o.issue_solved.type)}${o.issue_solved.note ? `: ${o.issue_solved.note}` : ''}`, cls: 'text-[#2F5B06]' });
+  for (const r of o.open_returns ?? []) {
+    const bits = [RETURN_WHY[r.kind], r.write_off && 'to write off', r.replacement_display_id && `replacement #${r.replacement_display_id} sent`, Number(r.refund_amount) > 0 && `${taka(Number(r.refund_amount))} back when it arrives`].filter(Boolean);
+    if (bits.length) lines.push({ text: `↩ ${bits.join(' · ')}`, cls: 'text-teal-800' });
+  }
+  if (o.replaces_display_id && o.old_goods_back !== null && o.old_goods_back !== undefined) lines.push({ text: o.old_goods_back ? 'The old one is back' : "The old one isn't back yet", cls: 'text-sky-800' });
+  if (o.customer_note) lines.push({ text: `“${o.customer_note}”`, cls: 'italic text-amber-800' });
+  if (!b.length && !lines.length) return empty ? <span className="text-xs text-ink-faint">—</span> : null;
+  return (
+    <span className="block min-w-0 space-y-1">
+      {b.length > 0 && <span className="flex flex-wrap gap-1">{b.map((x, k) => (
+        <span key={k} title={x.title ?? x.text} className={clsx('max-w-full truncate rounded-md px-1.5 py-0.5 text-[11px] font-semibold leading-4', x.cls)}>{x.text}</span>
+      ))}</span>}
+      {lines.map((l, k) => <span key={k} title={l.text} className={clsx('block text-xs leading-snug [overflow-wrap:anywhere] line-clamp-2', l.cls)}>{l.text}</span>)}
+    </span>
+  );
 }
 
 // ---- copy and call ----
@@ -192,29 +296,30 @@ function Customer({ o, large }: { o: OrderCard; large?: boolean }) {
 
 const SHOWN = 5;
 function ItemPhoto({ i, size = 'md' }: { i: OrderCard['items'][number]; size?: 'sm' | 'md' }) {
-  const box = size === 'sm' ? 'h-9 w-9' : 'h-10 w-10';
+  const box = size === 'sm' ? 'h-7 w-7' : 'h-8 w-8';
   return i.thumbnail
     ? <img src={i.thumbnail} alt="" className={clsx(box, 'shrink-0 rounded-lg object-cover', i.allocated === false && 'ring-2 ring-amber-300')} />
     : <span title={i.title} aria-hidden className={clsx(box, 'flex shrink-0 items-center justify-center rounded-lg bg-purple-50 text-sm text-purple-500')}>✂</span>;
 }
-function Items({ o }: { o: OrderCard }) {
+function Items({ o, compact, noNote }: { o: OrderCard; compact?: boolean; noNote?: boolean }) {
   const units = o.items.reduce((n, i) => n + i.quantity, 0);
+  const shown = compact ? 3 : SHOWN;
   return (
-    <span className="block min-w-0 space-y-1.5">
-      {o.items.slice(0, SHOWN).map((i) => (
-        <span key={i.id} className="flex min-w-0 items-center gap-2.5" title={i.allocated === false ? 'Not in stock yet (unallocated)' : undefined}>
-          <ItemPhoto i={i} />
-          <span className="min-w-0 truncate text-sm text-ink">
+    <span className="block min-w-0 space-y-1">
+      {o.items.slice(0, shown).map((i) => (
+        <span key={i.id} className={clsx('flex min-w-0 items-center', compact ? 'gap-2' : 'gap-2.5')} title={i.allocated === false ? 'Not in stock yet (unallocated)' : undefined}>
+          <ItemPhoto i={i} size={compact ? 'sm' : 'md'} />
+          <span className={clsx('min-w-0 truncate text-ink', compact ? 'text-[13px]' : 'text-sm')}>
             <span className="font-semibold tabular-nums">{i.quantity} ×</span> {i.title}{i.variant_title && <span className="text-ink-mute"> · {i.variant_title}</span>}
           </span>
         </span>
       ))}
-      {(o.items.length > SHOWN || o.items.length > 1) && (
-        <span className="block pl-[3.125rem] text-xs text-ink-mute">
-          {o.items.length > SHOWN && <>+{o.items.length - SHOWN} more · </>}{o.items.length} items · {units} units
+      {(o.items.length > shown || o.items.length > 1) && (
+        <span className={clsx('block text-xs text-ink-mute', compact ? 'pl-9' : 'pl-[2.625rem]')}>
+          {o.items.length > shown && <>+{o.items.length - shown} more · </>}{o.items.length} items · {units} units
         </span>
       )}
-      {o.customer_note && <span className="block truncate pl-[3.125rem] text-xs italic text-amber-800" title={o.customer_note}>“{o.customer_note}”</span>}
+      {o.customer_note && !noNote && <span className={clsx('block truncate text-xs italic text-amber-800', compact ? 'pl-9' : 'pl-[2.625rem]')} title={o.customer_note}>“{o.customer_note}”</span>}
     </span>
   );
 }
@@ -258,44 +363,87 @@ export type ViewProps = {
   consignment?: boolean;
   charges?: boolean;
   action?: (o: OrderCard) => ReactNode; // a button per order, e.g. Settle
+  hidden?: Set<string>; // optional list columns switched off
+  issue?: boolean; // the Issues view: a "What happened" column
 };
+
+// The Issues view's line: what's wrong or how it ended (its latest event), who and when, and what's left to do.
+function IssueLine({ o }: { o: OrderCard }) {
+  const e = o.issue_event;
+  const flagged = o.open_flags.length > 0;
+  const comingBack = o.parcels.some((p) => p.status === 'returning') || (o.open_returns ?? []).length > 0;
+  const next = flagged ? 'Resolve it' : o.stage === 'returning' ? (comingBack ? 'Mark it received when it arrives' : 'Settle the return charge')
+    : o.replaces_display_id && !['delivered', 'settled', 'closed'].includes(o.stage) ? `Replacement: ${STAGE_NAME[o.stage] ?? label(o.stage)}` : null;
+  return (
+    <span className="block min-w-0 space-y-0.5 text-sm">
+      {flagged ? o.open_flags.map((f) => <span key={f.id} className="block text-red-700">⚑ <b className="font-semibold">{label(f.type)}</b>{f.note ? `: ${f.note}` : ''}</span>)
+        : e ? <span className="block text-ink">{describeEvent(e.kind, e.data)}</span> : null}
+      {o.replaces_display_id && <span className="block text-sky-700">⇄ Exchange for #{o.replaces_display_id}{o.old_goods_back === false ? ' · the old one isn\'t back yet' : ''}</span>}
+      {e && !flagged && <span className="block text-xs text-ink-mute">{e.actor_name ?? 'system'} · {dateTime(e.at)}</span>}
+      {next && <span className="block text-xs font-medium text-amber-700">→ {next}</span>}
+    </span>
+  );
+}
+
+// Columns: [✓] Order · [Channel] · Customer · Items · [Consignment] · [Status: All tab] · Amount · Action. Every row is
+// its own grid, so every column has a set width (or share): the headings and the rows line up whatever is in them.
+function columns(p: Pick<ViewProps, 'onSelect' | 'hidden' | 'consignment' | 'showStage' | 'action' | 'issue'>) {
+  const on = (key: string) => !p.hidden?.has(key);
+  const show = { channel: on('channel'), customer: on('customer'), items: on('items'), consignment: !!p.consignment && on('consignment'), status: p.showStage && on('status'), amount: on('amount'), issue: !!p.issue, notes: on('notes') };
+  const hasAction = !!p.action;
+  const cols = [p.onSelect && '1.25rem', '7.5rem', show.channel && '6.5rem', show.customer && 'minmax(0,1fr)', show.issue && 'minmax(0,1.5fr)', show.items && 'minmax(0,1.3fr)', show.notes && 'minmax(0,1fr)', show.consignment && '10rem',
+    show.status && '8.5rem', show.amount && '6.5rem', hasAction && '9.75rem', !show.customer && !show.items && 'minmax(0,1fr)'].filter(Boolean).join(' ');
+  return { show, cols, hasAction };
+}
+const EDGE = 'px-4 md:px-8';
+
+// The column headings: a row of their own above the scrolling list (so rows never pass over them).
+export function OrderListHeader(p: ViewProps) {
+  const { show, cols, hasAction } = columns(p);
+  return (
+    <div className={clsx('hidden shrink-0 border-y border-line bg-[#F3F2ED] [scrollbar-gutter:stable] xl:block', 'overflow-hidden')}>
+      <div className={clsx('grid items-center gap-x-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-ink-mute', EDGE)} style={{ gridTemplateColumns: cols }}>
+        {p.onSelect && <span />}
+        <span>Order</span>{show.channel && <span>Channel</span>}{show.customer && <span>Customer</span>}{show.issue && <span>What happened</span>}{show.items && <span>Items</span>}{show.notes && <span>Notes</span>}{show.consignment && <span>{p.charges ? 'Consignment · charge' : 'Consignment'}</span>}
+        {show.status && <span>Status</span>}{show.amount && <span>Amount</span>}{hasAction && <span className="text-right">Action</span>}{!show.customer && !show.items && <span />}
+      </div>
+    </div>
+  );
+}
 
 export function OrderList(p: ViewProps) {
   const nav = useNavigate();
-  const hasAction = !!p.action && p.orders.some((o) => p.action!(o));
-  // Columns: [✓] Order · Customer · Items · [Consignment] · [Status: All tab] · Amount · [action]
-  // Every row is its own grid, so every column has a set width (or share): rows then line up whatever is in them.
-  const cols = [p.onSelect && '1.25rem', '7.5rem', '6.5rem', 'minmax(0,1fr)', 'minmax(0,1.6fr)', p.consignment && '10rem', p.showStage && '8.5rem', '6.5rem', hasAction && '8.5rem'].filter(Boolean).join(' ');
+  const { show, cols, hasAction } = columns(p);
   return (
     <div>
-      {/* Wide screens: aligned columns */}
+      {/* Wide screens: aligned columns, edge to edge (the headings are OrderListHeader) */}
       <div className="hidden xl:block">
-        <div className="grid items-center gap-x-4 rounded-t-xl border-b border-line bg-slate-50/70 px-5 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-ink-mute" style={{ gridTemplateColumns: cols }}>
-          {p.onSelect && <Check checked={p.orders.length > 0 && p.orders.every((o) => p.selected.has(o.id))} onChange={(v) => p.onSelectAll?.(v)} label="Select all on this page" />}
-          <span>Order</span><span>Channel</span><span>Customer</span><span>Items</span>{p.consignment && <span>{p.charges ? 'Consignment · charge' : 'Consignment'}</span>}
-          {p.showStage && <span>Status</span>}<span>Amount</span>{hasAction && <span>Action</span>}
-        </div>
         {p.orders.map((o) => {
           const sel = p.selected.has(o.id);
           return (
             <div key={o.id} onClick={() => nav(`/orders/${o.id}`)} style={{ gridTemplateColumns: cols }}
-              className={clsx('group grid cursor-pointer items-start gap-x-4 border-b border-line px-5 py-4 transition last:border-b-0', sel ? 'bg-brand-soft/60' : 'hover:bg-slate-50')}>
+              className={clsx('group relative grid cursor-pointer items-start gap-x-4 border-b border-line py-3 transition', EDGE,
+                sel ? 'bg-brand-soft/60' : alarm(o) ? 'bg-red-50 shadow-[inset_3px_0_0_#dc2626] hover:bg-red-100/70' : 'hover:bg-slate-50')}>
               {p.onSelect && <span className="pt-1"><Check checked={sel} onChange={(v) => p.onSelect!(o.id, v)} label={`Select order ${o.display_id}`} /></span>}
               <span className="block min-w-0 space-y-1">
                 <Link to={`/orders/${o.id}`} onClick={stop} className="block text-[15px] font-semibold leading-tight text-ink hover:text-brand">#{o.display_id}</Link>
                 <When o={o} />
-                <span className="flex flex-col items-start gap-1 pt-0.5"><Waiting o={o} /><Tags o={o} /></span>
+                <span className="block pt-0.5"><Waiting o={o} /></span>
+                {!show.notes && o.on_hold && <span className="block text-xs font-medium text-red-700">⏸ On hold{o.hold_reason ? `: ${o.hold_reason}` : ''}</span>}
               </span>
-              <Source o={o} />
-              <Customer o={o} />
-              <Items o={o} />
-              {p.consignment && <Consignment o={o} charges={p.charges} />}
-              {p.showStage && <span className="pt-0.5"><StagePill o={o} /></span>}
-              <span className="block">
+              {show.channel && <Source o={o} />}
+              {show.customer && <Customer o={o} />}
+              {show.issue && <IssueLine o={o} />}
+              {show.items && <Items o={o} noNote={show.notes} />}
+              {show.notes && <Notes o={o} />}
+              {show.consignment && <Consignment o={o} charges={p.charges} />}
+              {show.status && <span className="pt-0.5"><StagePill o={o} /></span>}
+              {show.amount && <span className="block">
                 <span className="block font-semibold tabular-nums text-ink">{taka(o.total)}</span>
                 <PayLine o={o} />
-              </span>
-              {hasAction && <span className="flex" onClick={stop}>{p.action!(o)}</span>}
+              </span>}
+              {hasAction && <span className="flex justify-end" onClick={stop}>{p.action!(o)}</span>}
+              {!show.customer && !show.items && <span />}
             </div>
           );
         })}
@@ -307,7 +455,8 @@ export function OrderList(p: ViewProps) {
           const sel = p.selected.has(o.id);
           const action = p.action?.(o);
           return (
-            <div key={o.id} onClick={() => nav(`/orders/${o.id}`)} className={clsx('group flex cursor-pointer gap-3 px-4 py-3.5 transition', sel ? 'bg-brand-soft/60' : 'hover:bg-slate-50')}>
+            <div key={o.id} onClick={() => nav(`/orders/${o.id}`)} className={clsx('group flex cursor-pointer gap-3 px-4 py-3.5 transition',
+              sel ? 'bg-brand-soft/60' : alarm(o) ? 'bg-red-50 shadow-[inset_3px_0_0_#dc2626]' : 'hover:bg-slate-50')}>
               {p.onSelect && <span className="pt-0.5"><Check checked={sel} onChange={(v) => p.onSelect!(o.id, v)} label={`Select order ${o.display_id}`} /></span>}
               <span className="block min-w-0 flex-1 space-y-2">
                 <span className="flex items-start justify-between gap-3">
@@ -318,8 +467,10 @@ export function OrderList(p: ViewProps) {
                   </span>
                   <span className="block shrink-0 text-right"><span className="block font-semibold tabular-nums">{taka(o.total)}</span><PayLine o={o} /></span>
                 </span>
-                <span className="flex flex-wrap items-center gap-1.5">{p.showStage && <StagePill o={o} />}<Waiting o={o} /><Tags o={o} /></span>
-                <span className="grid gap-3 sm:grid-cols-2"><Customer o={o} /><Items o={o} /></span>
+                <span className="flex flex-wrap items-center gap-1.5">{p.showStage && <StagePill o={o} />}<Waiting o={o} /></span>
+                <Notes o={o} empty={false} />
+                {p.issue && <IssueLine o={o} />}
+                <span className="grid gap-3 sm:grid-cols-2"><Customer o={o} /><Items o={o} noNote /></span>
                 {p.consignment && <span className="block"><Consignment o={o} charges={p.charges} /></span>}
                 {action && <span className="flex justify-end" onClick={stop}>{action}</span>}
               </span>
@@ -331,43 +482,40 @@ export function OrderList(p: ViewProps) {
   );
 }
 
-export function OrderCards(p: ViewProps & { narrow?: boolean }) {
+// Cards: compact enough for five across on a big screen. Columns: the chosen count on wide screens, fewer below.
+const COLS: Record<CardCols, string> = { 3: 'lg:grid-cols-3', 4: 'lg:grid-cols-3 xl:grid-cols-4', 5: 'lg:grid-cols-3 xl:grid-cols-5' };
+export function OrderCards(p: ViewProps & { cols?: CardCols }) {
   const nav = useNavigate();
   return (
-    <div className={clsx('grid gap-4 sm:grid-cols-2', p.narrow ? '2xl:grid-cols-3' : 'xl:grid-cols-3 2xl:grid-cols-4')}>
+    <div className={clsx('grid grid-cols-1 gap-3 sm:grid-cols-2', COLS[p.cols ?? 4])}>
       {p.orders.map((o) => {
         const sel = p.selected.has(o.id);
         const action = p.action?.(o);
         return (
           <div key={o.id} onClick={() => nav(`/orders/${o.id}`)}
-            className={clsx('group flex cursor-pointer flex-col rounded-xl border bg-white p-4 shadow-sm transition hover:-translate-y-px hover:shadow-md',
-              sel ? 'border-brand ring-2 ring-brand-lime/30' : 'border-line hover:border-slate-300')}>
-            <div className="flex items-start justify-between gap-2">
-              <span className="flex min-w-0 items-start gap-2.5">
-                {p.onSelect && <span className="pt-0.5"><Check checked={sel} onChange={(v) => p.onSelect!(o.id, v)} label={`Select order ${o.display_id}`} /></span>}
-                <span className="block min-w-0">
-                  <Link to={`/orders/${o.id}`} onClick={stop} className="text-[15px] font-semibold text-ink hover:text-brand">#{o.display_id}</Link>
-                  <When o={o} />
-                  <Source o={o} inline />
-                </span>
+            className={clsx('group relative flex min-w-0 cursor-pointer flex-col overflow-hidden rounded-xl border p-3 shadow-sm transition hover:-translate-y-px hover:shadow-md',
+              sel ? 'border-brand bg-white ring-2 ring-brand-lime/30' : alarm(o) ? 'border-red-200 bg-red-50 shadow-[inset_3px_0_0_#dc2626]' : 'border-line bg-white hover:border-slate-300')}>
+            {/* #number, marks, the amount */}
+            <div className="flex items-start gap-2">
+              {p.onSelect && <span className="pt-px"><Check checked={sel} onChange={(v) => p.onSelect!(o.id, v)} label={`Select order ${o.display_id}`} /></span>}
+              <span className="min-w-0 flex-1">
+                <Link to={`/orders/${o.id}`} onClick={stop} className="block text-[15px] font-semibold leading-tight text-ink hover:text-brand">#{o.display_id}</Link>
+                <When o={o} />
               </span>
-              <span className="flex shrink-0 flex-col items-end gap-1">{p.showStage && <StagePill o={o} />}<Waiting o={o} /></span>
+              <span className="shrink-0 text-right">
+                <span className="block font-semibold leading-tight tabular-nums text-ink">{taka(o.total)}</span>
+                <PayLine o={o} />
+              </span>
             </div>
-            <div className="mt-2"><Tags o={o} /></div>
+            <div className="mt-1.5 flex flex-wrap items-center gap-1">{p.showStage && <StagePill o={o} />}<Waiting o={o} /></div>
+            {p.issue && <div className="mt-2 rounded-lg bg-slate-50 px-2.5 py-2"><IssueLine o={o} /></div>}
+            {(badgesOf(o).length > 0 || o.customer_note) && <div className="mt-2"><Notes o={o} empty={false} /></div>}
 
-            <div className="mt-3"><Customer o={o} large /></div>
-            <div className="mt-4"><Items o={o} /></div>
-            {p.consignment && <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2.5"><Consignment o={o} charges={p.charges} /></div>}
+            <div className="mt-2.5 border-t border-line pt-2.5"><Customer o={o} /></div>
+            <div className="mt-2.5"><Items o={o} compact noNote /></div>
+            {p.consignment && <div className="mt-2.5 rounded-lg bg-slate-50 px-2.5 py-2"><Consignment o={o} charges={p.charges} /></div>}
 
-            <div className="mt-auto pt-4">
-              <div className="flex items-end justify-between gap-2 border-t border-line pt-3">
-                <span>
-                  <span className="block text-lg font-semibold leading-tight tabular-nums text-ink">{taka(o.total)}</span>
-                  <PayLine o={o} />
-                </span>
-                {action && <span onClick={stop}>{action}</span>}
-              </div>
-            </div>
+            {action && <div className="mt-auto flex justify-end pt-3" onClick={stop}>{action}</div>}
           </div>
         );
       })}

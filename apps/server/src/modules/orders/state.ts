@@ -39,6 +39,8 @@ export type OrderState = {
   items: ItemRow[];
   parcels: ParcelRow[];
   txns: TxnRow[];
+  // Money kept on an order that didn't go through (paid at the door before a refusal): not owed back.
+  kept_amount?: number;
 };
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
@@ -54,7 +56,7 @@ export function moneyOf(txns: TxnRow[]) {
 export const netPaid = (o: Pick<OrderState, 'txns'>) => { const m = moneyOf(o.txns); return r2(m.paid_total - m.refunded_total); };
 // What the customer still owes (never negative). A cancelled order owes nothing.
 export const outstanding = (o: Pick<OrderState, 'status' | 'total' | 'txns'>) => (o.status === 'cancelled' ? 0 : Math.max(0, r2(o.total - netPaid(o))));
-export const refundable = (o: Pick<OrderState, 'txns'>) => Math.max(0, netPaid(o));
+export const refundable = (o: Pick<OrderState, 'txns' | 'kept_amount'>) => Math.max(0, r2(netPaid(o) - (o.kept_amount ?? 0)));
 
 // ---------- parcels and items ----------
 
@@ -100,11 +102,13 @@ export function deriveFulfillmentStatus(o: Pick<OrderState, 'status' | 'items' |
   return allIn ? 'fulfilled' : 'partially_fulfilled';
 }
 
-export function derivePaymentStatus(o: Pick<OrderState, 'status' | 'payment_method' | 'total' | 'txns'>): PaymentStatus {
+export function derivePaymentStatus(o: Pick<OrderState, 'status' | 'payment_method' | 'total' | 'txns' | 'kept_amount'>): PaymentStatus {
   const { paid_total, refunded_total } = moneyOf(o.txns);
   const net = r2(paid_total - refunded_total);
   if (o.status === 'cancelled') {
-    if (net > 0) return 'refund_due';
+    // What they paid at the door and we keep is ours; only more than that is owed back.
+    if (net > (o.kept_amount ?? 0)) return 'refund_due';
+    if (net > 0) return 'paid';
     return refunded_total > 0 ? 'refunded' : 'not_paid';
   }
   if (refunded_total > 0) return net <= 0 ? 'refunded' : 'partially_refunded';
@@ -147,7 +151,7 @@ export function derive(o: OrderState): Derived {
 // ---------- actions and guards ----------
 
 export const ORDER_ACTIONS = ['place', 'confirm', 'cancel', 'complete', 'hold', 'release_hold', 'start_production', 'production_ready',
-  'edit_items', 'edit_contact', 'record_payment', 'record_refund', 'create_parcel', 'create_return', 'exchange'] as const;
+  'edit_items', 'correct_items', 'edit_contact', 'record_payment', 'record_refund', 'create_parcel', 'create_return', 'exchange'] as const;
 export type OrderAction = (typeof ORDER_ACTIONS)[number];
 export const PARCEL_ACTIONS = ['ship', 'deliver', 'mark_returning', 'receive_return', 'cancel'] as const;
 export type ParcelAction = (typeof PARCEL_ACTIONS)[number];
@@ -172,8 +176,9 @@ export function guard(o: OrderState, action: OrderAction): Refusal | null {
     case 'cancel':
       if (o.status === 'completed' || o.status === 'cancelled') return bad(action, o.status);
       // A parcel on the road must come back (or be called back) before the order can be cancelled.
-      return o.parcels.some((p) => p.status === 'shipped' || p.status === 'returning')
-        ? no('parcel_on_road', 'A parcel is with the courier. Mark it returned (or cancel the parcel) first.') : null;
+      if (o.parcels.some((p) => p.status === 'shipped' || p.status === 'returning')) return no('parcel_on_road', 'A parcel is with the courier. Mark it returned (or cancel the parcel) first.');
+      // Delivered goods are with the customer: cancelling wouldn't bring them (or the stock) back.
+      return o.parcels.some((p) => p.status === 'delivered') ? no('delivered', 'It was delivered: take it back with Return or exchange, or mark it completed') : null;
     case 'complete':
       if (!open(o.status)) return bad(action, o.status);
       return deriveFulfillmentStatus(o) === 'delivered' ? null : no('not_delivered', 'Only a delivered order can be completed');
@@ -190,11 +195,26 @@ export function guard(o: OrderState, action: OrderAction): Refusal | null {
       if (o.status !== 'confirmed') return bad(action, o.status);
       if (!isProductionType(o.order_type)) return no('not_production', 'Only pre-orders, custom and mixed orders are produced');
       return o.production_status === 'ready' ? no('already_ready', 'Already marked ready') : null;
+    // Items, the kind and the charges (everything that moves the total): until it's packed. Confirmed orders too; a
+    // line the shelf can't cover sends it back to "to confirm".
     case 'edit_items':
-      if (o.status !== 'draft' && o.status !== 'pending') return no('items_locked', 'Items can be changed only before the order is confirmed');
-      return anyParcel ? no('items_locked', 'Items can\'t be changed once a parcel exists') : null;
+      if (o.status === 'cancelled' || o.status === 'completed') return no('items_locked', `The order is ${o.status}: its items and charges can't change`);
+      return anyParcel ? no('items_locked', 'It\'s packed: unpack it to change the items or charges') : null;
+    // A delivered order's items, corrected (we entered the wrong one): the stock moves to match what was really sent.
+    case 'correct_items': {
+      if (o.status === 'cancelled') return no('items_locked', 'The order is cancelled: its items and charges can\'t change');
+      const out = o.parcels.filter((p) => p.status !== 'cancelled');
+      if (!out.length) return no('not_delivered', 'Nothing has gone out yet');
+      if (out.some((p) => p.status === 'packed')) return no('items_locked', 'It\'s packed: unpack it to change the items or charges');
+      if (out.some((p) => p.status === 'shipped')) return no('items_locked', 'It\'s with the courier: correct the items once it\'s delivered');
+      if (out.some((p) => p.status !== 'delivered') || o.items.some((i) => i.returned_quantity > 0)) {
+        return no('items_locked', 'Goods came back on this order: use Return or exchange instead');
+      }
+      return null;
+    }
+    // The customer, the addresses, the note, the channel: fixable on any order but a cancelled one.
     case 'edit_contact':
-      return o.status === 'cancelled' || o.status === 'completed' ? bad(action, o.status) : null;
+      return o.status === 'cancelled' ? bad(action, o.status) : null;
     case 'record_payment':
       if (o.status === 'cancelled') return bad(action, o.status);
       return outstanding(o) > 0 ? null : no('nothing_outstanding', 'Nothing is owed on this order');
@@ -212,12 +232,15 @@ export function guard(o: OrderState, action: OrderAction): Refusal | null {
   }
 }
 
-export function parcelGuard(o: OrderState, p: ParcelRow, action: ParcelAction): Refusal | null {
+// byCourier: the courier reporting what already happened (picked up, delivered) is applied even on hold; staff can't
+// send out an order that's on hold.
+export function parcelGuard(o: OrderState, p: ParcelRow, action: ParcelAction, byCourier = false): Refusal | null {
   const bad2 = () => no('invalid_parcel_transition', `Can't ${action.replace(/_/g, ' ')} a parcel that is ${p.status}`);
+  const held = !byCourier && o.on_hold ? no('on_hold', 'The order is on hold: release the hold first') : null;
   switch (action) {
-    case 'ship': return p.status === 'packed' && open(o.status) ? null : bad2();
+    case 'ship': return p.status === 'packed' && open(o.status) ? held : bad2();
     // Handing over at the counter skips shipping.
-    case 'deliver': return (p.status === 'packed' || p.status === 'shipped') && open(o.status) ? null : bad2();
+    case 'deliver': return (p.status === 'packed' || p.status === 'shipped') && open(o.status) ? (p.status === 'packed' ? held : null) : bad2();
     case 'mark_returning': return p.status === 'shipped' || p.status === 'delivered' ? null : bad2();
     case 'receive_return': return p.status === 'returning' ? null : bad2();
     case 'cancel': return p.status === 'packed' ? null : bad2();
@@ -245,9 +268,13 @@ export const STOCK_IN_SQL = `NOT EXISTS (SELECT 1 FROM order_items i JOIN varian
 //   → in_transit → delivered → settled (the courier's actual charge entered)
 //   returning: a parcel coming back, then (cancelled) waiting for its charge to be settled
 const PARCEL = (status: string, extra = '') => `EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status = '${status}'${extra})`;
+// Goods a customer is sending back (a return or an exchange), not received yet.
+const RETURN_OPEN = `EXISTS (SELECT 1 FROM order_returns r WHERE r.order_id = o.id AND r.status = 'requested')`;
+// A flagged order keeps its stage (it shows there, marked, and in Issues until resolved); "flagged" is not a stage of
+// its own any more, only a filter (FLAGGED_SQL).
+export const FLAGGED_SQL = `EXISTS (SELECT 1 FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'open')`;
 export const STAGE_SQL = `CASE
-  WHEN o.status <> 'draft' AND ${PARCEL('returning')} THEN 'returning'
-  WHEN o.status IN ('pending', 'confirmed') AND EXISTS (SELECT 1 FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'open') THEN 'flagged'
+  WHEN o.status <> 'draft' AND (${PARCEL('returning')} OR ${RETURN_OPEN}) THEN 'returning'
   WHEN o.status = 'pending' THEN 'to_confirm'
   WHEN o.settled_at IS NOT NULL THEN 'settled'
   WHEN o.status = 'confirmed' AND o.order_type <> 'ready_stock' AND COALESCE(o.production_status, '') <> 'ready'
@@ -262,11 +289,9 @@ export const STAGE_SQL = `CASE
 
 // Since when the order has waited in its stage (for "oldest waiting" and the cards' age).
 export const WAITING_SINCE_SQL = `CASE
-  WHEN o.status IN ('pending', 'confirmed') AND EXISTS (SELECT 1 FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'open')
-    AND NOT EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'returning')
-    THEN (SELECT min(fl.created_at) FROM order_flags fl WHERE fl.order_id = o.id AND fl.status = 'open')
   WHEN o.status = 'pending' THEN o.placed_at
   WHEN EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'returning') THEN (SELECT min(f.returning_at) FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'returning')
+  WHEN ${RETURN_OPEN} THEN (SELECT min(r.created_at) FROM order_returns r WHERE r.order_id = o.id AND r.status = 'requested')
   WHEN EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'packed') THEN (SELECT min(COALESCE(f.booked_at, f.packed_at)) FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'packed')
   WHEN EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'shipped') THEN (SELECT min(f.shipped_at) FROM fulfillments f WHERE f.order_id = o.id AND f.status = 'shipped')
   WHEN o.status = 'confirmed' THEN o.confirmed_at
