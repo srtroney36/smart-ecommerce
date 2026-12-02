@@ -1,6 +1,6 @@
 // The two ways to look at a list of orders: a list with aligned columns (a two-line row on narrower screens), or a
 // grid of cards. Both show the same things in the same order: who, what, where it stands, how much.
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { channelOf } from '../../components/status.tsx';
 import { clsx } from '../../components/ui.tsx';
@@ -63,7 +63,7 @@ export function ColumnsMenu({ hidden, onToggle, stage, disabled }: { hidden: Set
         <svg viewBox="0 0 20 20" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden><rect x="3" y="3.5" width="14" height="13" rx="2" /><path d="M8 3.5v13M12.5 3.5v13" /></svg>
       </button>
       {open && !disabled && (
-        <div className="absolute right-0 top-full z-30 mt-1.5 w-60 rounded-xl border border-line bg-white p-2 shadow-xl">
+        <div className="absolute right-0 top-full z-30 mt-1.5 w-60 rounded-xl border border-line bg-white p-2 text-ink shadow-xl">
           <div className="px-2 pb-1.5 pt-1 text-[11px] font-semibold uppercase tracking-wider text-ink-mute">Columns · {shown} of {OPTIONAL_COLUMNS.length}</div>
           {OPTIONAL_COLUMNS.map((c) => (
             <label key={c.key} className="flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm hover:bg-slate-50">
@@ -194,7 +194,8 @@ function Waiting({ o }: { o: OrderCard }) {
 const KIND_NAME: Record<string, string> = { pre_order: 'Pre-order', custom: 'Custom', mixed: 'Mixed' };
 const RETURN_WHY: Record<string, string> = { wrong_item: 'wrong product', damaged: 'damaged', unwanted: 'customer return', exchange: 'exchange' };
 type Badge = { text: string; cls: string; title?: string };
-// "Wrong item · Back to work: called back · by Rafi, 3 Dec 14:20"
+const OLD_GOODS = { coming: "The old one isn't back yet", back: 'The old one is back', kept: 'The old one stays with the customer' } as const;
+// "Wrong item · Resolved: called back · by Rafi, 3 Dec 14:20"
 export const solvedTitle = (x: IssueSolved) => [label(x.type), x.note, [x.by && `by ${x.by}`, x.at && new Date(x.at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })].filter(Boolean).join(', ')].filter(Boolean).join(' · ');
 function badgesOf(o: OrderCard): Badge[] {
   const b: Badge[] = [];
@@ -204,6 +205,7 @@ function badgesOf(o: OrderCard): Badge[] {
   const tb = o.status !== 'completed' && o.status !== 'cancelled' && !['delivered', 'settled', 'closed'].includes(o.stage) ? timingBadge(o.delivery_timing, o.delivery_date) : null;
   if (tb) b.push({ text: tb.text, cls: TIMING_TONE[tb.tone], title: tb.title });
   for (const r of o.open_returns ?? []) b.push({ text: `↩ Coming back · ${r.units}`, cls: 'bg-teal-50 text-teal-700', title: `${r.units} unit${r.units > 1 ? 's' : ''} coming back` });
+  if (o.parcels.some((p) => p.status === 'returning')) b.push({ text: '↩ Parcel coming back', cls: 'bg-teal-50 text-teal-700', title: 'Not delivered: on its way back to us' });
   if (o.replaces_display_id) b.push({ text: `⇄ Exchange for #${o.replaces_display_id}`, cls: 'bg-sky-50 text-sky-700' });
   else if (o.replaced_by_display_id) b.push({ text: `⇄ Replacement #${o.replaced_by_display_id}`, cls: 'bg-sky-50 text-sky-700' });
   if (o.unallocated > 0) b.push(o.stock_in ? { text: '◆ Stock in, allocate', cls: 'bg-[#EAF9D6] text-[#2F5B06]' } : { text: '◇ Needs stock', cls: 'bg-amber-50 text-amber-800' });
@@ -213,26 +215,43 @@ function badgesOf(o: OrderCard): Badge[] {
 }
 // Red: on hold, or flagged and not resolved yet.
 const alarm = (o: OrderCard) => o.on_hold || (o.open_flags.length > 0 && o.status !== 'cancelled');
-function Notes({ o, empty = true }: { o: OrderCard; empty?: boolean }) {
+// What the list does for a flagged order (open the resolve center, and receive goods coming back), from the page.
+export const OrderActsCtx = createContext<{ resolve?: (o: OrderCard) => void; receive?: (o: OrderCard) => void }>({});
+// A flagged order's Resolve, right where it says it's flagged (and a Received button where something is coming back).
+function IssueButtons({ o }: { o: OrderCard }) {
+  const acts = useContext(OrderActsCtx);
+  const flagged = o.open_flags.length > 0 && o.status !== 'cancelled';
+  const back = o.parcels.some((p) => p.status === 'returning') || (o.open_returns ?? []).length > 0;
+  if (!(flagged && acts.resolve) && !(back && acts.receive)) return null;
+  return (
+    <span className="flex flex-wrap gap-1 pt-0.5">
+      {flagged && acts.resolve && <button type="button" onClick={(e) => { e.stopPropagation(); acts.resolve!(o); }}
+        className="rounded-md bg-red-600 px-2 py-0.5 text-[11px] font-semibold text-white shadow-sm transition hover:bg-red-700">⚑ Resolve</button>}
+      {back && acts.receive && <button type="button" onClick={(e) => { e.stopPropagation(); acts.receive!(o); }}
+        className="rounded-md bg-teal-600 px-2 py-0.5 text-[11px] font-semibold text-white shadow-sm transition hover:bg-teal-700">↩ Received…</button>}
+    </span>
+  );
+}
+function Notes({ o, empty = true, buttons = true }: { o: OrderCard; empty?: boolean; buttons?: boolean }) {
   const b = badgesOf(o);
   const lines: { text: string; cls: string }[] = [];
   if (o.on_hold && o.hold_reason) lines.push({ text: o.hold_reason, cls: 'font-medium text-red-700' });
   for (const f of o.open_flags) if (f.note) lines.push({ text: `⚑ ${f.note}`, cls: 'text-red-700' });
-  if (o.open_flags.length && o.status !== 'cancelled') lines.push({ text: '→ Resolve it (it\'s waiting in Issues)', cls: 'font-semibold text-red-700' });
   if (o.issue_solved) lines.push({ text: `✓ ${label(o.issue_solved.type)}${o.issue_solved.note ? `: ${o.issue_solved.note}` : ''}`, cls: 'text-[#2F5B06]' });
   for (const r of o.open_returns ?? []) {
     const bits = [RETURN_WHY[r.kind], r.write_off && 'to write off', r.replacement_display_id && `replacement #${r.replacement_display_id} sent`, Number(r.refund_amount) > 0 && `${taka(Number(r.refund_amount))} back when it arrives`].filter(Boolean);
     if (bits.length) lines.push({ text: `↩ ${bits.join(' · ')}`, cls: 'text-teal-800' });
   }
-  if (o.replaces_display_id && o.old_goods_back !== null && o.old_goods_back !== undefined) lines.push({ text: o.old_goods_back ? 'The old one is back' : "The old one isn't back yet", cls: 'text-sky-800' });
+  if (o.replaces_display_id && o.old_goods) lines.push({ text: OLD_GOODS[o.old_goods], cls: 'text-sky-800' });
   if (o.customer_note) lines.push({ text: `“${o.customer_note}”`, cls: 'italic text-amber-800' });
-  if (!b.length && !lines.length) return empty ? <span className="text-xs text-ink-faint">—</span> : null;
+  if (!b.length && !lines.length) return empty ? <span className="text-xs text-ink-faint">—</span> : null; // (flagged orders always have a badge)
   return (
     <span className="block min-w-0 space-y-1">
       {b.length > 0 && <span className="flex flex-wrap gap-1">{b.map((x, k) => (
         <span key={k} title={x.title ?? x.text} className={clsx('max-w-full truncate rounded-md px-1.5 py-0.5 text-[11px] font-semibold leading-4', x.cls)}>{x.text}</span>
       ))}</span>}
       {lines.map((l, k) => <span key={k} title={l.text} className={clsx('block text-xs leading-snug [overflow-wrap:anywhere] line-clamp-2', l.cls)}>{l.text}</span>)}
+      {buttons && <IssueButtons o={o} />}
     </span>
   );
 }
@@ -372,15 +391,16 @@ function IssueLine({ o }: { o: OrderCard }) {
   const e = o.issue_event;
   const flagged = o.open_flags.length > 0;
   const comingBack = o.parcels.some((p) => p.status === 'returning') || (o.open_returns ?? []).length > 0;
-  const next = flagged ? 'Resolve it' : o.stage === 'returning' ? (comingBack ? 'Mark it received when it arrives' : 'Settle the return charge')
+  const next = flagged ? null : o.stage === 'returning' ? (comingBack ? null : 'Settle the return charge')
     : o.replaces_display_id && !['delivered', 'settled', 'closed'].includes(o.stage) ? `Replacement: ${STAGE_NAME[o.stage] ?? label(o.stage)}` : null;
   return (
     <span className="block min-w-0 space-y-0.5 text-sm">
       {flagged ? o.open_flags.map((f) => <span key={f.id} className="block text-red-700">⚑ <b className="font-semibold">{label(f.type)}</b>{f.note ? `: ${f.note}` : ''}</span>)
         : e ? <span className="block text-ink">{describeEvent(e.kind, e.data)}</span> : null}
-      {o.replaces_display_id && <span className="block text-sky-700">⇄ Exchange for #{o.replaces_display_id}{o.old_goods_back === false ? ' · the old one isn\'t back yet' : ''}</span>}
+      {o.replaces_display_id && <span className="block text-sky-700">⇄ Exchange for #{o.replaces_display_id}{o.old_goods === 'coming' ? ' · the old one isn\'t back yet' : ''}</span>}
       {e && !flagged && <span className="block text-xs text-ink-mute">{e.actor_name ?? 'system'} · {dateTime(e.at)}</span>}
       {next && <span className="block text-xs font-medium text-amber-700">→ {next}</span>}
+      <IssueButtons o={o} />
     </span>
   );
 }
@@ -435,7 +455,7 @@ export function OrderList(p: ViewProps) {
               {show.customer && <Customer o={o} />}
               {show.issue && <IssueLine o={o} />}
               {show.items && <Items o={o} noNote={show.notes} />}
-              {show.notes && <Notes o={o} />}
+              {show.notes && <Notes o={o} buttons={!show.issue} />}
               {show.consignment && <Consignment o={o} charges={p.charges} />}
               {show.status && <span className="pt-0.5"><StagePill o={o} /></span>}
               {show.amount && <span className="block">
@@ -468,7 +488,7 @@ export function OrderList(p: ViewProps) {
                   <span className="block shrink-0 text-right"><span className="block font-semibold tabular-nums">{taka(o.total)}</span><PayLine o={o} /></span>
                 </span>
                 <span className="flex flex-wrap items-center gap-1.5">{p.showStage && <StagePill o={o} />}<Waiting o={o} /></span>
-                <Notes o={o} empty={false} />
+                <Notes o={o} empty={false} buttons={!p.issue} />
                 {p.issue && <IssueLine o={o} />}
                 <span className="grid gap-3 sm:grid-cols-2"><Customer o={o} /><Items o={o} noNote /></span>
                 {p.consignment && <span className="block"><Consignment o={o} charges={p.charges} /></span>}
@@ -509,7 +529,7 @@ export function OrderCards(p: ViewProps & { cols?: CardCols }) {
             </div>
             <div className="mt-1.5 flex flex-wrap items-center gap-1">{p.showStage && <StagePill o={o} />}<Waiting o={o} /></div>
             {p.issue && <div className="mt-2 rounded-lg bg-slate-50 px-2.5 py-2"><IssueLine o={o} /></div>}
-            {(badgesOf(o).length > 0 || o.customer_note) && <div className="mt-2"><Notes o={o} empty={false} /></div>}
+            {(badgesOf(o).length > 0 || o.customer_note) && <div className="mt-2"><Notes o={o} empty={false} buttons={!p.issue} /></div>}
 
             <div className="mt-2.5 border-t border-line pt-2.5"><Customer o={o} /></div>
             <div className="mt-2.5"><Items o={o} compact noNote /></div>

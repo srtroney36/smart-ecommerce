@@ -1,6 +1,6 @@
 // The admin's small UI kit: consistent, quiet, readable. Tailwind only.
 import clsx from 'clsx';
-import { useEffect, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from 'react';
+import { useEffect, useId, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from 'react';
 import { TopBarSlot, useCrumbs } from './pageChrome.tsx';
 
 export { clsx };
@@ -100,6 +100,7 @@ export function PageHeader({ title, subtitle, actions, back }: { title: ReactNod
 }
 
 export function Modal({ open, onClose, title, children, footer, wide }: { open: boolean; onClose: () => void; title: ReactNode; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
+  const titleId = useId();
   useEffect(() => {
     if (!open) return;
     const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
@@ -109,9 +110,9 @@ export function Modal({ open, onClose, title, children, footer, wide }: { open: 
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-obsidian/45 p-4 pt-[8vh]" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={clsx('w-full rounded-xl bg-white shadow-xl', wide ? 'max-w-3xl' : 'max-w-lg')}>
+      <div role="dialog" aria-modal aria-labelledby={titleId} className={clsx('w-full rounded-xl bg-white shadow-xl', wide ? 'max-w-3xl' : 'max-w-lg')}>
         <header className="flex items-center justify-between border-b border-line px-5 py-3">
-          <h3 className="font-semibold">{title}</h3>
+          <h3 id={titleId} className="font-semibold">{title}</h3>
           <button onClick={onClose} className="rounded p-1 text-ink-mute hover:bg-slate-100" aria-label="Close">✕</button>
         </header>
         <div className="max-h-[70vh] overflow-y-auto p-5">{children}</div>

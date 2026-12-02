@@ -80,7 +80,7 @@ function RangePicker({ value, onApply, onCancel }: { value: Range; onApply: (r: 
   const shown: Range = anchor && hover ? (hover < anchor ? { from: hover, to: anchor } : { from: anchor, to: hover }) : draft;
 
   return (
-    <div className="absolute right-0 top-full z-30 mt-2 flex w-[min(92vw,640px)] flex-col overflow-hidden rounded-xl border border-line bg-white shadow-xl sm:flex-row max-sm:fixed max-sm:inset-x-3 max-sm:top-20 max-sm:w-auto">
+    <div className="absolute right-0 top-full z-30 mt-2 flex w-[min(92vw,640px)] flex-col overflow-hidden rounded-xl border border-line bg-white text-ink shadow-xl sm:flex-row max-sm:fixed max-sm:inset-x-3 max-sm:top-20 max-sm:w-auto">
       <div className="flex gap-1 overflow-x-auto border-b border-line bg-slate-50 p-2 sm:w-40 sm:flex-col sm:border-b-0 sm:border-r">
         {presets().map((p) => (
           <button key={p.label} type="button" onClick={() => { setDraft(p.range); setAnchor(null); if (p.range) setMonth(addMonths(p.range.to, -1)); }}

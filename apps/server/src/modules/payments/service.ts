@@ -9,6 +9,7 @@ import { conflict, unavailable } from '../../lib/errors.ts';
 import { newId, newToken } from '../../lib/ids.ts';
 import { SYSTEM } from '../../http.ts';
 import { placeOrder, runOrderTx } from '../orders/service.ts';
+import { beginStep } from '../orders/steps.ts';
 
 export type Provider = 'sslcommerz' | 'bkash';
 
@@ -84,9 +85,15 @@ async function settle(ctx: Ctx, sessionId: string, reference: string, method: 's
     const s = (await tx.query<{ order_id: string; status: string; amount: number }>('SELECT order_id, status, amount FROM payment_sessions WHERE id = $1 FOR UPDATE', [sessionId])).rows[0];
     if (!s) return null;
     if (s.status === 'paid') return s.order_id;
+    // A step of its own, marked online: money that really came in is never reverted (nor anything before it).
+    await beginStep(tx, s.order_id);
     await tx.query(`UPDATE payment_sessions SET status = 'paid', data = data || $2, updated_at = now() WHERE id = $1`, [sessionId, JSON.stringify(data)]);
-    await tx.query(`INSERT INTO order_transactions (id, order_id, kind, amount, method, reference, note, provider_data) VALUES ($1, $2, 'payment', $3, $4, $5, 'Paid online', $6)
+    const paid = await tx.query(`INSERT INTO order_transactions (id, order_id, kind, amount, method, reference, note, provider_data) VALUES ($1, $2, 'payment', $3, $4, $5, 'Paid online', $6)
       ON CONFLICT DO NOTHING`, [newId('transaction'), s.order_id, s.amount, method, reference, JSON.stringify(data)]);
+    if (paid.rowCount) {
+      await tx.query(`INSERT INTO order_events (order_id, kind, data, actor_name) VALUES ($1, 'payment', $2, 'payment gateway')`,
+        [s.order_id, JSON.stringify({ amount: Number(s.amount), method, reference, online: true })]);
+    }
     const o = (await tx.query<{ status: string }>('SELECT status FROM orders WHERE id = $1', [s.order_id])).rows[0];
     if (o?.status === 'draft') await placeOrder(tx, s.order_id, SYSTEM, emit, { confirm: autoConfirm });
     else if (o?.status === 'cancelled') {

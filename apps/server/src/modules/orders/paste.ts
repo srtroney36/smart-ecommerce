@@ -34,7 +34,7 @@ const num = (s: string | undefined) => { const m = ascii(s ?? '').replace(/,/g, 
 // The shop's products, as the form adds them (what's free on the shelf, when tracked).
 async function catalog(db: Q): Promise<Variant[]> {
   return (await db.query<Variant>(`SELECT v.id, p.title AS product_title, v.title, v.sku, v.price::float AS price, COALESCE(v.image_url, p.thumbnail) AS thumbnail,
-      CASE WHEN v.manage_inventory THEN GREATEST(0, v.stock_on_hand - v.stock_reserved) END AS available
+      CASE WHEN NOT v.manage_inventory OR v.allow_backorder OR p.is_made_to_order THEN NULL ELSE GREATEST(0, v.stock_on_hand - v.stock_reserved) END AS available
     FROM variants v JOIN products p ON p.id = v.product_id WHERE v.deleted_at IS NULL AND p.deleted_at IS NULL AND p.status <> 'archived'
     ORDER BY p.title, v.position NULLS LAST, v.title LIMIT 2000`)).rows;
 }

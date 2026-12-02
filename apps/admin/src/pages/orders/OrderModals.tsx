@@ -1,6 +1,7 @@
 // The Orders page's windows and row buttons: the packing list for the ticked orders (to print or send), and each
 // row's action button with its "⋯" menu. (Resolving a flag, returns and exchanges: ResolveModal.tsx.)
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Button, ErrorNote, Input, Modal, Select, Textarea, clsx } from '../../components/ui.tsx';
 import { api, post } from '../../lib/api.ts';
 import { addDays } from '../../lib/dates.ts';
@@ -43,16 +44,26 @@ const about = (s: Step) => {
 const KIND_TITLE: Record<Kind, string> = { next: 'Other ways', order: 'This order', problem: 'Problems' };
 
 // The row's action: the next step as a button, everything else in a menu that says what each choice does.
+// The menu floats over the page (it isn't cut off by the list it sits in), below the button or, with more room there,
+// above it; taller than the room, it scrolls. Scrolling the page or resizing closes it.
+type MenuPos = { right: number; top?: number; bottom?: number; maxHeight: number };
 export function RowAction({ steps, busy }: { steps: Step[]; busy?: boolean }) {
-  const [open, setOpen] = useState<false | 'down' | 'up'>(false);
+  const [open, setOpen] = useState<MenuPos | false>(false);
   const box = useRef<HTMLSpanElement>(null);
+  const menu = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     if (!open) return;
-    const close = (e: MouseEvent) => { if (box.current && !box.current.contains(e.target as Node)) setOpen(false); };
+    const close = (e: MouseEvent) => { const t = e.target as Node; if (!box.current?.contains(t) && !menu.current?.contains(t)) setOpen(false); };
     const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    const away = (e: Event) => { if (!menu.current?.contains(e.target as Node)) setOpen(false); };
     document.addEventListener('mousedown', close);
     document.addEventListener('keydown', esc);
-    return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', esc); };
+    window.addEventListener('scroll', away, true);
+    window.addEventListener('resize', away);
+    return () => {
+      document.removeEventListener('mousedown', close); document.removeEventListener('keydown', esc);
+      window.removeEventListener('scroll', away, true); window.removeEventListener('resize', away);
+    };
   }, [open]);
   const [main, ...more] = steps;
   if (!main) return null;
@@ -61,10 +72,11 @@ export function RowAction({ steps, busy }: { steps: Step[]; busy?: boolean }) {
   const face = strong ? 'bg-brand-lime text-brand-limeFg hover:brightness-95' : 'bg-slate-100 text-ink hover:bg-slate-200';
   const groups = (['next', 'order', 'problem'] as Kind[]).map((k) => ({ k, steps: more.filter((s) => about(s).kind === k) })).filter((g) => g.steps.length);
   const toggle = () => {
-    if (open) { setOpen(false); return; }
-    // Near the bottom of the window it opens upward, so it's never cut off.
-    const r = box.current?.getBoundingClientRect();
-    setOpen(r && window.innerHeight - r.bottom < 340 ? 'up' : 'down');
+    if (open || !box.current) { setOpen(false); return; }
+    const r = box.current.getBoundingClientRect();
+    const below = window.innerHeight - r.bottom - 12, above = r.top - 12;
+    const right = window.innerWidth - r.right;
+    setOpen(below >= 360 || below >= above ? { right, top: r.bottom + 6, maxHeight: below } : { right, bottom: window.innerHeight - r.top + 6, maxHeight: above });
   };
   return (
     <span ref={box} className="relative inline-flex items-stretch" onClick={(e) => e.stopPropagation()}>
@@ -80,9 +92,9 @@ export function RowAction({ steps, busy }: { steps: Step[]; busy?: boolean }) {
           <svg viewBox="0 0 20 20" className={clsx('h-4 w-4 transition-transform', open && 'rotate-180')} fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="m6 8 4 4 4-4" /></svg>
         </button>
       )}
-      {open && (
-        <span role="menu" className={clsx('absolute right-0 z-30 w-72 overflow-hidden rounded-xl border border-line bg-white py-1.5 text-left shadow-xl',
-          open === 'up' ? 'bottom-full mb-1.5' : 'top-full mt-1.5')}>
+      {open && createPortal(
+        <span ref={menu} role="menu" onClick={(e) => e.stopPropagation()} style={{ position: 'fixed', right: open.right, top: open.top, bottom: open.bottom, maxHeight: open.maxHeight }}
+          className="z-[45] block w-72 overflow-y-auto rounded-xl border border-line bg-white py-1.5 text-left shadow-xl">
           {groups.map((g, gi) => (
             <span key={g.k} className={clsx('block', gi > 0 && 'mt-1 border-t border-line pt-1')}>
               <span className="block px-3 pb-0.5 pt-1.5 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{KIND_TITLE[g.k]}</span>
@@ -102,7 +114,7 @@ export function RowAction({ steps, busy }: { steps: Step[]; busy?: boolean }) {
               })}
             </span>
           ))}
-        </span>
+        </span>, document.body,
       )}
     </span>
   );
@@ -117,7 +129,9 @@ export function HoldModal({ orders, onClose, onSave, busy, error }: {
   orders: { display_id: number }[] | null; onClose: () => void; onSave: (reason: string) => void; busy?: boolean; error?: unknown;
 }) {
   const [why, setWhy] = useState('');
-  useEffect(() => { setWhy(''); }, [orders]);
+  // Fresh when it opens (for other orders), not each time the page refreshes the order behind it.
+  const which = orders?.map((o) => o.display_id).join(',') ?? '';
+  useEffect(() => { setWhy(''); }, [which]);
   const n = orders?.length ?? 0;
   return (
     <Modal open={!!orders} onClose={onClose} title={n === 1 ? `Put #${orders![0].display_id} on hold` : `Put ${n} orders on hold`}
@@ -150,7 +164,8 @@ export function DeliveryTimingModal({ order, onClose, onSave, busy, error }: {
 }) {
   const [timing, setTiming] = useState<TimingChoice>('');
   const [date, setDate] = useState('');
-  useEffect(() => { setTiming((order?.delivery_timing as TimingChoice) ?? ''); setDate(order?.delivery_date ?? ''); }, [order]);
+  // From the order when it opens, not again each time the page refreshes it (what's being chosen stays).
+  useEffect(() => { setTiming((order?.delivery_timing as TimingChoice) ?? ''); setDate(order?.delivery_date ?? ''); }, [order?.display_id]); // eslint-disable-line react-hooks/exhaustive-deps
   const t = todayStr();
   const quick: [string, string][] = [['Tomorrow', addDays(t, 1)], ['In 2 days', addDays(t, 2)], ['In 3 days', addDays(t, 3)], ['In a week', addDays(t, 7)]];
   const needsDate = timing === 'on_date';
@@ -193,13 +208,6 @@ export type PackOrder = {
   display_id: number; customer_name: string; customer_phone: string; shipping_area: string | null; shipping_district: string; customer_note: string | null;
   items: { title: string; variant_title: string | null; sku: string | null; thumbnail?: string | null; quantity: number }[];
 };
-// From the list's cards: only what's still to pack.
-export const packOrdersOf = (cards: { display_id: number; customer_name: string; customer_phone: string; shipping_area: string | null; shipping_district: string; customer_note: string | null;
-  items: { title: string; variant_title: string | null; sku: string | null; thumbnail: string | null; quantity: number; remaining: number }[] }[]): PackOrder[] =>
-  [...cards].sort((a, b) => a.display_id - b.display_id).map((o) => ({
-    display_id: o.display_id, customer_name: o.customer_name, customer_phone: o.customer_phone, shipping_area: o.shipping_area, shipping_district: o.shipping_district,
-    customer_note: o.customer_note, items: o.items.filter((i) => i.remaining > 0).map((i) => ({ title: i.title, variant_title: i.variant_title, sku: i.sku, thumbnail: i.thumbnail, quantity: i.remaining })),
-  })).filter((o) => o.items.length);
 const unitsOf = (o: PackOrder) => o.items.reduce((n, i) => n + i.quantity, 0);
 const where = (o: PackOrder) => [o.shipping_area, o.shipping_district].filter(Boolean).join(', ');
 
@@ -210,72 +218,4 @@ export function packingText(orders: PackOrder[]) {
       ...o.items.map((i) => `  ☐ ${i.quantity} × ${i.title}${i.variant_title ? ` · ${i.variant_title}` : ''}${i.sku ? ` [${i.sku}]` : ''}`),
       ...(o.customer_note ? [`  Note: ${o.customer_note}`] : [])]),
   ].join('\n');
-}
-
-export function PackingListModal({ open, orders, skipped, onClose, onPrint }: {
-  open: boolean; orders: PackOrder[]; skipped: number; onClose: () => void; onPrint: () => void;
-}) {
-  const text = packingText(orders);
-  const units = orders.reduce((n, o) => n + unitsOf(o), 0);
-  return (
-    <Modal open={open} onClose={onClose} wide title={`Packing list · ${orders.length} order${orders.length === 1 ? '' : 's'}`}
-      footer={<>
-        <span className="mr-auto self-center text-sm text-ink-mute">{units} unit{units === 1 ? '' : 's'} in {orders.length} parcel{orders.length === 1 ? '' : 's'}</span>
-        <Button disabled={!orders.length} onClick={() => window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener')}>WhatsApp</Button>
-        <Button disabled={!orders.length} onClick={() => { window.location.href = `mailto:?subject=${encodeURIComponent(`Packing list · ${orders.length} orders`)}&body=${encodeURIComponent(text)}`; }}>Email</Button>
-        <Button variant="primary" disabled={!orders.length} onClick={onPrint}>Print</Button>
-      </>}>
-      {skipped > 0 && <p className="mb-3 text-xs text-ink-mute">{skipped} ticked order{skipped === 1 ? ' is' : 's are'} already fully packed and left out.</p>}
-      {!orders.length ? <p className="py-6 text-center text-sm text-ink-mute">Nothing left to pack: these orders are already in parcels.</p> : (
-        <div className="space-y-3">
-          {orders.map((o) => (
-            <section key={o.display_id} className="overflow-hidden rounded-xl border border-line">
-              <header className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 border-b border-line bg-slate-50 px-3 py-2">
-                <span className="text-[15px] font-bold text-ink">#{o.display_id}</span>
-                <span className="text-sm font-medium text-ink">{o.customer_name}</span>
-                <span className="text-xs tabular-nums text-ink-mute">{o.customer_phone}</span>
-                <span className="text-xs text-ink-mute">{where(o)}</span>
-                <span className="ml-auto text-xs font-semibold text-ink-soft">{unitsOf(o)} unit{unitsOf(o) === 1 ? '' : 's'}</span>
-              </header>
-              <ul className="divide-y divide-line">
-                {o.items.map((i, k) => (
-                  <li key={k} className="flex items-center gap-3 px-3 py-2">
-                    <span className="h-4 w-4 shrink-0 rounded border-2 border-slate-300" aria-hidden />
-                    {i.thumbnail ? <img src={i.thumbnail} alt="" className="h-9 w-9 shrink-0 rounded-lg object-cover" /> : <span className="h-9 w-9 shrink-0 rounded-lg bg-slate-100" />}
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm font-medium text-ink">{i.title}{i.variant_title && <span className="font-normal text-ink-mute"> · {i.variant_title}</span>}</span>
-                      {i.sku && <span className="block truncate text-xs text-ink-mute">{i.sku}</span>}
-                    </span>
-                    <span className="shrink-0 text-base font-semibold tabular-nums">× {i.quantity}</span>
-                  </li>
-                ))}
-              </ul>
-              {o.customer_note && <p className="border-t border-line bg-amber-50/60 px-3 py-1.5 text-xs italic text-amber-900">“{o.customer_note}”</p>}
-            </section>
-          ))}
-        </div>
-      )}
-    </Modal>
-  );
-}
-
-// The printed packing list (shown only when printing): one block per order, kept whole on a page.
-export function PackingListPrint({ orders, store }: { orders: PackOrder[]; store: string }) {
-  const units = orders.reduce((n, o) => n + unitsOf(o), 0);
-  return (
-    <div className="hidden p-8 text-sm print:block">
-      <div className="flex justify-between border-b pb-2"><div className="text-lg font-bold">{store}</div>
-        <div className="text-right"><div className="font-bold">Packing list · {orders.length} orders · {units} units</div><div>{new Date().toLocaleString('en-GB')}</div></div></div>
-      {orders.map((o) => (
-        <div key={o.display_id} className="mt-4 break-inside-avoid border-b pb-3">
-          <div className="flex flex-wrap gap-x-3"><b className="text-base">#{o.display_id}</b><span className="font-semibold">{o.customer_name}</span><span>{o.customer_phone}</span><span>{where(o)}</span>
-            <span className="ml-auto">{unitsOf(o)} units</span></div>
-          <table className="mt-1 w-full"><tbody>{o.items.map((i, k) => (
-            <tr key={k}><td className="w-6 py-0.5">☐</td><td>{i.title}{i.variant_title ? ` — ${i.variant_title}` : ''}</td><td className="text-ink-mute">{i.sku ?? ''}</td><td className="w-12 text-right font-semibold">× {i.quantity}</td></tr>
-          ))}</tbody></table>
-          {o.customer_note && <p className="mt-1 italic">Note: {o.customer_note}</p>}
-        </div>
-      ))}
-    </div>
-  );
 }

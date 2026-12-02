@@ -219,6 +219,21 @@ export function registerCommerceRoutes(app: FastifyInstance, ctx: Ctx) {
     return { order: o };
   });
 
+  // The invoice page (a link staff send the customer): the id is unguessable, so it is the key. Everything an invoice
+  // shows: the shop, who it's billed and delivered to, the lines, the money and how it was paid.
+  app.get('/store/orders/:id/invoice', async (req) => {
+    const { id } = req.params as { id: string };
+    const o = (await db.query(`SELECT o.id, o.display_id, o.status, o.payment_status, o.payment_method, o.subtotal, o.shipping_total, o.discount_total, o.total,
+        o.paid_total, o.refunded_total, GREATEST(0, o.total - (o.paid_total - o.refunded_total)) AS due, o.placed_at, o.created_at, o.promo_code,
+        o.customer_name, o.customer_phone, o.customer_email, o.shipping_address, o.shipping_area, o.shipping_district,
+        o.billing_same_as_shipping, o.billing_name, o.billing_phone, o.billing_address, o.billing_area, o.billing_district,
+        (SELECT json_agg(json_build_object('title', i.title, 'variant_title', i.variant_title, 'sku', i.sku, 'quantity', i.quantity, 'unit_price', i.unit_price) ORDER BY i.position)
+          FROM order_items i WHERE i.order_id = o.id) AS items
+      FROM orders o WHERE o.id = $1 AND o.deleted_at IS NULL AND o.status NOT IN ('draft', 'cancelled')`, [id])).rows[0];
+    if (!o) throw notFound('Invoice not found');
+    return { invoice: o, store: await ctx.settings.get('store') };
+  });
+
   // Order tracking by order number + phone: status, the steps so far, and the courier link.
   app.get('/store/track', async (req) => {
     const q = parse(z.object({ order: z.string().regex(/^#?\d{1,12}$/), phone: z.string().max(30) }), req.query);

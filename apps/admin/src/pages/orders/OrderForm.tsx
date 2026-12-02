@@ -95,7 +95,6 @@ export function OrderForm({ draft, setDraft, submitLabel, onSubmit, busy, error,
               <button type="button" className="px-1.5 text-ink-mute hover:text-red-600" onClick={() => set({ items: d.items.filter((_, j) => j !== k) })} aria-label="Remove">✕</button></>}
             </div>
           ))}
-          {!locked && !split && <Button size="sm" type="button" onClick={addCustom}>+ Custom item</Button>}
           {short && !locked && <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">◇ Some items have less stock than ordered. {edit
             ? <>Saving takes them <b>unallocated</b>: the order waits in <b>To confirm</b> until you allocate the stock.</>
             : <>The order is taken <b>unallocated</b>: it waits in <b>To confirm</b> and you allocate the stock when it comes in.</>}</p>}

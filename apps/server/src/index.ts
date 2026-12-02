@@ -28,12 +28,23 @@ if (db.kind === 'pglite') {
 
 const ctx = createContext(db, config);
 const app = await buildApp(ctx, { logger: config.env !== 'test', startBackground: true });
-await app.listen({ port: config.port, host: config.host });
 
-const stop = async () => {
-  await app.close();
+// Stop cleanly (a `node --watch` restart sends SIGTERM): finish open requests, then close the database so the next
+// start finds it shut down, not crashed. Never longer than 10s.
+let stopping = false;
+const stop = async (code = 0) => {
+  if (stopping) return;
+  stopping = true;
+  setTimeout(() => { console.error('Stopping took over 10s: exiting anyway'); process.exit(1); }, 10_000).unref();
+  await app.close().catch((e) => console.error('close:', e));
   await db.close();
-  process.exit(0);
+  process.exit(code);
 };
-process.on('SIGINT', stop);
-process.on('SIGTERM', stop);
+process.on('SIGINT', () => void stop());
+process.on('SIGTERM', () => void stop());
+try {
+  await app.listen({ port: config.port, host: config.host });
+} catch (e) {
+  console.error(`Can't listen on port ${config.port}: ${(e as Error).message}`);
+  await stop(1);
+}

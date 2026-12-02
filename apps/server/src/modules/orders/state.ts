@@ -26,7 +26,9 @@ export type ParcelStatus = (typeof PARCEL_STATUSES)[number];
 export type OrderType = (typeof ORDER_TYPES)[number];
 
 export type ParcelRow = { id: string; status: ParcelStatus; items: { order_item_id: string; quantity: number }[] };
-export type ItemRow = { id: string; quantity: number; unit_price: number; returned_quantity: number; variant_id: string | null };
+// dropped_quantity: units taken off the order (came back undelivered, not to be sent again); not to pack nor charge.
+export type ItemRow = { id: string; quantity: number; unit_price: number; returned_quantity: number; variant_id: string | null; dropped_quantity?: number };
+const wanted = (i: Pick<ItemRow, 'quantity' | 'dropped_quantity'>) => i.quantity - (i.dropped_quantity ?? 0);
 export type TxnRow = { kind: 'payment' | 'refund'; amount: number };
 
 export type OrderState = {
@@ -84,7 +86,7 @@ export function itemProgress(items: Pick<ItemRow, 'id'>[], parcels: ParcelRow[])
 
 export function remainingToFulfil(o: Pick<OrderState, 'items' | 'parcels'>): Map<string, number> {
   const p = itemProgress(o.items, o.parcels);
-  return new Map(o.items.map((i) => [i.id, i.quantity - p.get(i.id)!.fulfilled_quantity]));
+  return new Map(o.items.map((i) => [i.id, Math.max(0, wanted(i) - p.get(i.id)!.fulfilled_quantity)]));
 }
 export const allRemaining = (o: Pick<OrderState, 'items' | 'parcels'>) =>
   [...remainingToFulfil(o)].filter(([, n]) => n > 0).map(([order_item_id, quantity]) => ({ order_item_id, quantity }));
@@ -94,7 +96,7 @@ export function deriveFulfillmentStatus(o: Pick<OrderState, 'status' | 'items' |
   const live = o.parcels.filter(isLive);
   if (!live.length) return o.parcels.some((p) => p.status === 'returning' || p.status === 'returned') ? 'returned' : 'not_fulfilled';
   const prog = itemProgress(o.items, o.parcels);
-  const allIn = o.items.length > 0 && o.items.every((i) => prog.get(i.id)!.fulfilled_quantity >= i.quantity);
+  const allIn = o.items.length > 0 && o.items.every((i) => prog.get(i.id)!.fulfilled_quantity >= wanted(i));
   const states = live.map((p) => p.status);
   const every = (s: ParcelStatus) => allIn && states.every((x) => x === s);
   if (states.includes('delivered')) return every('delivered') ? 'delivered' : 'partially_delivered';
@@ -113,6 +115,7 @@ export function derivePaymentStatus(o: Pick<OrderState, 'status' | 'payment_meth
   }
   if (refunded_total > 0) return net <= 0 ? 'refunded' : 'partially_refunded';
   if (paid_total > 0) return paid_total >= o.total ? 'paid' : 'partially_paid';
+  if (o.total <= 0 && o.status !== 'draft') return 'paid'; // nothing to pay (a free replacement)
   if (o.status === 'draft') return 'not_paid';
   // Cash on delivery: the money is expected from the courier.
   return o.payment_method === 'cod' && o.total > 0 ? 'awaiting' : 'not_paid';
@@ -151,7 +154,7 @@ export function derive(o: OrderState): Derived {
 // ---------- actions and guards ----------
 
 export const ORDER_ACTIONS = ['place', 'confirm', 'cancel', 'complete', 'hold', 'release_hold', 'start_production', 'production_ready',
-  'edit_items', 'correct_items', 'edit_contact', 'record_payment', 'record_refund', 'create_parcel', 'create_return', 'exchange'] as const;
+  'edit_items', 'correct_items', 'edit_contact', 'record_payment', 'record_refund', 'create_parcel', 'create_return'] as const;
 export type OrderAction = (typeof ORDER_ACTIONS)[number];
 export const PARCEL_ACTIONS = ['ship', 'deliver', 'mark_returning', 'receive_return', 'cancel'] as const;
 export type ParcelAction = (typeof PARCEL_ACTIONS)[number];
@@ -227,8 +230,6 @@ export function guard(o: OrderState, action: OrderAction): Refusal | null {
       return [...remainingToFulfil(o).values()].some((n) => n > 0) ? null : no('nothing_to_pack', 'Every item is already in a parcel');
     case 'create_return':
       return o.parcels.some((p) => p.status === 'delivered') ? null : no('not_delivered', 'Returns are for delivered parcels; a refused parcel is marked returning instead');
-    case 'exchange':
-      return o.parcels.some((p) => p.status === 'delivered') ? null : no('not_delivered', 'Only a delivered order can be exchanged');
   }
 }
 
@@ -279,7 +280,7 @@ export const STAGE_SQL = `CASE
   WHEN o.settled_at IS NOT NULL THEN 'settled'
   WHEN o.status = 'confirmed' AND o.order_type <> 'ready_stock' AND COALESCE(o.production_status, '') <> 'ready'
     AND NOT EXISTS (SELECT 1 FROM fulfillments f WHERE f.order_id = o.id AND f.status IN ('packed', 'shipped', 'delivered')) THEN 'in_production'
-  WHEN o.status = 'confirmed' AND EXISTS (SELECT 1 FROM order_items i WHERE i.order_id = o.id AND i.fulfilled_quantity < i.quantity) THEN 'to_pack'
+  WHEN o.status = 'confirmed' AND EXISTS (SELECT 1 FROM order_items i WHERE i.order_id = o.id AND i.fulfilled_quantity < i.quantity - i.dropped_quantity) THEN 'to_pack'
   WHEN o.status = 'confirmed' AND ${PARCEL('packed', ' AND f.consignment_id IS NULL')} THEN 'to_ship'
   WHEN o.status = 'confirmed' AND ${PARCEL('packed')} THEN 'courier_booked'
   WHEN o.status = 'confirmed' AND ${PARCEL('shipped')} THEN 'in_transit'

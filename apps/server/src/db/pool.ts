@@ -62,12 +62,16 @@ export function pgDb(connectionString: string, opts: { max?: number } = {}): Db 
 // PGlite for tests (and a zero-setup local demo). Imported lazily so production never loads the WASM build.
 export async function pgliteDb(dataDir?: string): Promise<Db> {
   const { PGlite, types } = await import('@electric-sql/pglite');
-  if (dataDir) (await import('node:fs')).mkdirSync(dataDir, { recursive: true });
+  const release = dataDir ? await claimFolder(dataDir) : () => {};
   // Options must be the only argument: PGlite(undefined, opts) silently ignores them.
   const db = new PGlite({
     ...(dataDir ? { dataDir } : {}),
     parsers: { [types.NUMERIC]: (v: string) => Number(v), [types.INT8]: (v: string) => Number(v) },
   });
+  // Rows a crashed transaction wrote carry its id. Should the restarted counter land on that id again (it did once,
+  // after two processes shared the folder), Postgres reads them as its own and an INSERT ... ON CONFLICT loops
+  // forever at 100% CPU. Using up the next ids as rolled back makes any such rows plainly aborted (~0.1s).
+  if (dataDir) await db.exec('BEGIN; SELECT txid_current(); ROLLBACK;'.repeat(1000));
   // PGlite has one connection: transactions must not interleave, so they queue here.
   let chain: Promise<unknown> = Promise.resolve();
   const q: Query = async (sql, params) => {
@@ -89,8 +93,37 @@ export async function pgliteDb(dataDir?: string): Promise<Db> {
       chain = next.catch(() => {});
       return next as never;
     },
-    close: () => db.close(),
+    close: async () => { await db.close(); release(); },
   };
+}
+
+// One process per PGlite folder. PGlite runs Postgres inside this process and writes a placeholder postmaster.pid,
+// so nothing stops a second server (or `npm run seed`) opening the same folder, and two writers overwrite each
+// other's transaction log. A lock file beside the folder names the process that has it; one left by a process
+// that is gone is taken over.
+async function claimFolder(dataDir: string): Promise<() => void> {
+  const fs = await import('node:fs');
+  fs.mkdirSync(dataDir, { recursive: true });
+  const lock = `${dataDir.replace(/[\\/]+$/, '')}.lock`;
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; } };
+  for (let tries = 0; ; tries++) {
+    try {
+      fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST' || tries > 2) throw e;
+      const pid = Number(fs.readFileSync(lock, 'utf8').trim());
+      if (pid > 0 && alive(pid)) {
+        throw new Error(`The local database ${dataDir} is open in another process (pid ${pid}). Stop that one first: two processes writing one PGlite folder break it.`);
+      }
+      fs.rmSync(lock, { force: true });
+    }
+  }
+  const release = () => {
+    try { if (fs.readFileSync(lock, 'utf8').trim() === String(process.pid)) fs.rmSync(lock); } catch { /* already gone */ }
+  };
+  process.once('exit', release);
+  return release;
 }
 
 // One row or null.

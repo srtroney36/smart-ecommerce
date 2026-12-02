@@ -28,7 +28,7 @@ export function Dashboard() {
     { n: p.stages.courier_booked?.count, label: 'booked, waiting for pickup', to: '/orders?stage=courier_booked&range=all', wait: p.stages.courier_booked?.oldest_waiting_minutes },
     { n: p.stages.returning?.count, label: 'parcels coming back', to: '/orders?stage=returning&range=all' },
     { n: p.ai_drafts, label: 'orders the AI drafted', to: '/orders?status=draft&range=all' },
-    { n: p.follow_ups_due, label: 'follow-ups due', to: '/orders?flagged=true&range=all' },
+    { n: p.follow_ups_due, label: 'follow-ups due', to: '/orders?issue=open&range=all' },
     { n: inbox.needs_human, label: 'chats need you', to: '/inbox' },
     { n: inbox.drafts, label: 'AI replies waiting for approval', to: '/inbox' },
     { n: d.data.low_stock, label: 'products low on stock', to: '/inventory?low=true' },

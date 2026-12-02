@@ -9,9 +9,9 @@ export type IssueSolved = { type: string; note: string | null; at: string; by: s
 export type OrderCard = {
   id: string; display_id: number; status: string; payment_status: string; fulfillment_status: string; order_type: string; production_status: string | null;
   source: string; created_via: string; customer_name: string; customer_phone: string; shipping_address: string; shipping_area: string | null; shipping_district: string;
-  customer_note: string | null; payment_method: string; subtotal: number; shipping_total: number; discount_total: number; total: number; paid_total: number; outstanding: number;
+  customer_note: string | null; payment_method: string; subtotal: number; shipping_total: number; discount_total: number; total: number; paid_total: number; refunded_total: number; outstanding: number;
   on_hold: boolean; hold_reason: string | null; placed_at: string; stage: string; waiting_since: string | null; conversation_id: string | null;
-  unallocated: number; stock_in: boolean; settled_at: string | null; customer_alt_phone: string | null; tracking_sent_at: string | null; created_by_name: string | null;
+  unallocated: number; stock_in: boolean; settled_at: string | null; customer_alt_phone: string | null; tracking_sent_at: string | null; invoice_sent_at?: string | null; created_by_name: string | null;
   delivery_timing?: string | null; delivery_date?: string | null;
   items: { id: string; title: string; variant_title: string | null; sku: string | null; thumbnail: string | null; quantity: number; unit_price: number; remaining: number; allocated: boolean }[];
   parcels: { id: string; status: string; courier: string; consignment_id: string | null; tracking_code: string | null; tracking_url?: string | null; courier_status: string | null; issue: string | null; cod_amount: number | null;
@@ -19,15 +19,16 @@ export type OrderCard = {
   open_flags: { id: string; type: string; note: string | null; follow_up_on: string | null }[];
   // Goods coming back, and an exchange's other side (see queries.ts CARD).
   open_returns?: { id: string; kind: string; write_off: boolean; units: number; refund_amount: number | string; replacement_display_id: number | null }[];
-  replaced_by_display_id?: number | null; replaces_display_id?: number | null; old_goods_back?: boolean | null;
+  replaced_by_display_id?: number | null; replaces_display_id?: number | null; old_goods?: 'coming' | 'back' | 'kept' | null;
   // In the Issues view: when it happened, and the latest event saying what.
   // Flagged, then resolved, with nothing from it still under way: "Issue solved", and how.
   issue_solved?: IssueSolved | null;
   issue_at?: string | null; issue_event?: { kind: string; data: Record<string, unknown>; actor_name: string | null; at: string } | null;
+  // A step of it can be reverted (undone, as if it never happened).
+  can_revert?: boolean;
 };
 
 export const STAGES = [
-  { value: 'flagged', label: 'Flagged', help: 'Flagged for a follow-up: resolve each one: back to its stage, cancel or delete it, delivered directly, or a return or exchange' },
   { value: 'to_confirm', label: 'To confirm', help: 'Placed: call the customer and confirm. Unallocated orders wait here until their stock comes in' },
   { value: 'in_production', label: 'In production', help: 'Pre-orders and custom pieces being made' },
   { value: 'to_pack', label: 'To pack', help: 'Confirmed and in stock: Book courier sends it to Courier booked; Mark as packed (sending it yourself) to Packed; Dispatched sends it straight out to In transit' },
@@ -38,8 +39,6 @@ export const STAGES = [
   { value: 'returning', label: 'Coming back', help: 'Refused at the door, or goods a customer is returning or exchanging: mark each received when it arrives, and settle the return charge' },
   { value: 'settled', label: 'Settled', help: "Done: delivered or returned, with the courier's actual charge recorded" },
 ] as const;
-// Tabs that only show while they hold orders (or are open).
-export const WHEN_USED: string[] = ['flagged', 'in_production', 'to_ship', 'returning'];
 // Tabs where the consignment column shows, and those that also show each parcel's courier charge.
 export const CONSIGNMENT_TABS = ['courier_booked', 'in_transit', 'delivered', 'returning', 'settled'];
 export const CHARGE_TABS = ['delivered', 'returning', 'settled'];
@@ -83,25 +82,3 @@ export const StatusLine = ({ o }: { o: Pick<OrderCard, 'status' | 'payment_statu
 );
 
 // Packing slips for the packing table: one per page, the address big, what to pack, how much to collect.
-export function PackingSlips({ orders, store }: { orders: OrderCard[]; store: { name: string; invoice_phone?: string; order_phone?: string; invoice_address?: string; address?: string } }) {
-  return (
-    <div className="hidden print:block">
-      {orders.map((o) => (
-        <div key={o.id} className="break-after-page p-6 text-sm" style={{ breakAfter: 'page' }}>
-          <div className="flex justify-between border-b pb-2">
-            <div><div className="text-lg font-bold">{store.name}</div><div>{store.invoice_phone || store.order_phone}</div><div>{store.invoice_address || store.address}</div></div>
-            <div className="text-right"><div className="text-xl font-bold">#{o.display_id}</div><div>{new Date(o.placed_at).toLocaleDateString('en-GB')}</div></div>
-          </div>
-          <div className="mt-3"><div className="text-xs uppercase text-slate-500">Deliver to</div>
-            <div className="text-lg font-semibold">{o.customer_name} · {o.customer_phone}</div>
-            <div className="text-base">{o.shipping_address}{o.shipping_area ? `, ${o.shipping_area}` : ''}, {o.shipping_district}</div></div>
-          <table className="mt-4 w-full"><tbody>
-            {o.items.map((i) => <tr key={i.id} className="border-b"><td className="py-1">☐ {i.title}{i.variant_title ? ` — ${i.variant_title}` : ''}{i.sku ? ` [${i.sku}]` : ''}</td><td className="text-right font-semibold">× {i.quantity}</td></tr>)}
-          </tbody></table>
-          <div className="mt-4 text-right text-lg">Collect: <b>{taka(o.outstanding)}</b> {o.outstanding === 0 && '(paid)'}</div>
-          {o.customer_note && <div className="mt-2 rounded border p-2">Note: {o.customer_note}</div>}
-        </div>
-      ))}
-    </div>
-  );
-}

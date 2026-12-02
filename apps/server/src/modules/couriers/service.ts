@@ -5,17 +5,24 @@
 import type { Ctx } from '../../context.ts';
 import { badRequest, conflict, notFound } from '../../lib/errors.ts';
 import type { Actor } from '../../http.ts';
-import { addFlag, parcelAction, runOrderTx } from '../orders/service.ts';
+import { addFlag, parcelAction, resolveFlag, runOrderTx } from '../orders/service.ts';
+import { beginStep } from '../orders/steps.ts';
 import { COURIER_ADAPTERS, isCourier, type CourierState } from './adapters.ts';
 
 const COURIER_ACTOR: Actor = { id: null, name: 'courier update' };
 
-export async function bookParcel(ctx: Ctx, parcelId: string, courier: string, actor: Actor) {
+// Whether a courier can take bookings now (switched on, its keys set), checked before anything is packed for it.
+export async function courierReady(ctx: Ctx, courier: string) {
   if (!isCourier(courier)) throw badRequest('unknown_courier', 'Choose Steadfast, RedX or Pathao');
   const adapter = COURIER_ADAPTERS[courier];
   const s = await ctx.settings.get('couriers');
   if (!s.enabled[courier]) throw conflict('courier_disabled', `${adapter.name} is switched off in Settings → Couriers`);
   if (!adapter.configured(ctx.config)) throw conflict('courier_not_configured', `${adapter.name}'s API keys are not set on the server`);
+  return { adapter, settings: s };
+}
+
+export async function bookParcel(ctx: Ctx, parcelId: string, courier: string, actor: Actor) {
+  const { adapter, settings: s } = await courierReady(ctx, courier);
   const p = (await ctx.db.query<{ id: string; order_id: string; status: string; consignment_id: string | null; cod_amount: number | null; display_id: number;
     customer_name: string; customer_phone: string; customer_alt_phone: string | null; shipping_address: string; shipping_area: string | null; shipping_district: string; customer_note: string | null;
     units: number; grams: number | null; titles: string; on_hold: boolean; order_status: string }>(
@@ -45,6 +52,7 @@ export async function bookParcel(ctx: Ctx, parcelId: string, courier: string, ac
   const rate = s.rates[courier];
   const fee = booked.delivery_charge ?? (rate ? (p.shipping_district.toLowerCase() === 'dhaka' ? rate.inside_dhaka : rate.outside_dhaka) : 0);
   await runOrderTx(ctx, async (tx, emit) => {
+    await beginStep(tx, p.order_id); // booking is a step: reverting it clears the booking here (the courier keeps theirs)
     // fee_confirmed: the courier stated its charge, so the order can settle on its own once delivered.
     await tx.query(`UPDATE fulfillments SET courier = $2, consignment_id = $3, tracking_code = $4, tracking_url = $5, courier_fee = $6, courier_state = 'pending',
       booked_at = now(), issue = NULL, last_synced_at = now(), fee_confirmed = $7 WHERE id = $1`,
@@ -65,11 +73,12 @@ export async function applyCourierStatus(ctx: Ctx, parcelId: string, state: Cour
   if (state === p.courier_state && state !== 'unknown') return;
   const act = async (a: Parameters<typeof parcelAction>[2], b = {}) =>
     runOrderTx(ctx, (tx, emit) => parcelAction(tx, parcelId, a, { ...b, by_courier: true }, COURIER_ACTOR, emit)).catch((e) => ctx.log.warn({ parcel: parcelId, action: a, error: String(e?.message ?? e) }, 'courier status not applied'));
+  // (A flag that can't be added, e.g. the order was cancelled meanwhile, never stops the status being applied.)
   const flag = async (note: string) =>
     runOrderTx(ctx, async (tx, emit) => {
       await tx.query('UPDATE fulfillments SET issue = $2 WHERE id = $1', [parcelId, note]);
       await addFlag(tx, p.order_id, { type: 'courier_issue', note, source: 'courier' }, COURIER_ACTOR, emit);
-    });
+    }).catch((e) => ctx.log.warn({ parcel: parcelId, error: String(e?.message ?? e) }, 'courier flag not added'));
   if (state === 'in_transit' && p.status === 'packed') await act('ship');
   else if (state === 'delivered' && (p.status === 'packed' || p.status === 'shipped')) await act('deliver');
   else if ((state === 'returned' || state === 'cancelled') && (p.status === 'shipped' || p.status === 'delivered')) {
@@ -81,8 +90,9 @@ export async function applyCourierStatus(ctx: Ctx, parcelId: string, state: Cour
   // Moving on clears a courier issue.
   if (state === 'in_transit' || state === 'delivered') {
     await ctx.db.query(`UPDATE fulfillments SET issue = NULL WHERE id = $1 AND issue IS NOT NULL AND issue NOT LIKE 'Booking failed%'`, [parcelId]);
-    await ctx.db.query(`UPDATE order_flags SET status = 'resolved', resolved_at = now(), resolution_note = 'Courier: parcel moving again'
-      WHERE order_id = $1 AND type = 'courier_issue' AND source = 'courier' AND status = 'open'`, [p.order_id]);
+    // (Through resolveFlag, so the timeline and Issues → Resolved say so.)
+    const open = (await ctx.db.query<{ id: string }>(`SELECT id FROM order_flags WHERE order_id = $1 AND type = 'courier_issue' AND source = 'courier' AND status = 'open'`, [p.order_id])).rows;
+    for (const f of open) await runOrderTx(ctx, (tx, emit) => resolveFlag(tx, f.id, true, 'Courier: parcel moving again', COURIER_ACTOR, emit));
   }
 }
 

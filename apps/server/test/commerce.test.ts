@@ -1,7 +1,7 @@
 // End to end through the HTTP API: website checkout, the processing queue, couriers, money, stock and profit.
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import { body, json, seedProduct, testApp, type TestApp } from './helpers.ts';
+import { body, editOrder, json, seedProduct, testApp, type TestApp } from './helpers.ts';
 
 let t: TestApp;
 before(async () => {
@@ -282,9 +282,9 @@ describe('website order to delivered', () => {
     assert.equal((await t.admin('POST', `/admin/customers/${d.customer_id}/addresses`, { name: 'X', address: 'Somewhere', district: 'Atlantis' })).json().error, 'invalid_district');
 
     // The billing address of an order can be changed, or set back to the delivery address.
-    await t.admin('POST', `/admin/orders/${o2.id}/edit`, { billing: { name: 'Haque Traders', address: 'Suite 9, Motijheel C/A', district: 'Dhaka' } });
+    body(await editOrder(t, o2.id, (w) => ({ ...w, billing: { name: 'Haque Traders', address: 'Suite 9, Motijheel C/A', district: 'Dhaka' } })));
     assert.equal(body<Detail>(await t.admin('GET', `/admin/orders/${o2.id}`)).order.billing_address, 'Suite 9, Motijheel C/A');
-    await t.admin('POST', `/admin/orders/${o2.id}/edit`, { billing: null });
+    body(await editOrder(t, o2.id, (w) => ({ ...w, billing: null })));
     const back = body<Detail>(await t.admin('GET', `/admin/orders/${o2.id}`)).order;
     assert.deepEqual([back.billing_same_as_shipping, back.billing_address], [true, null]);
 
@@ -312,7 +312,7 @@ describe('website order to delivered', () => {
     assert.equal((await t.ctx.db.query<{ alt_phone: string }>('SELECT alt_phone FROM customers WHERE id = $1', [d.customer_id])).rows[0].alt_phone, '01855000222');
     assert.equal(body<D>(await t.admin('GET', `/admin/orders/${body<D>(await take('01755000111')).order.id}`)).order.customer_alt_phone, null);
     assert.equal((await take('12345')).json().error, 'invalid_alt_phone');
-    await t.admin('POST', `/admin/orders/${o.id}/edit`, { customer_alt_phone: null });
+    body(await editOrder(t, o.id, (w) => ({ ...w, customer: { ...w.customer, alt_phone: null } })));
     assert.equal(body<D>(await t.admin('GET', `/admin/orders/${o.id}`)).order.customer_alt_phone, null);
 
     // Not before a courier has it.
@@ -335,6 +335,15 @@ describe('website order to delivered', () => {
     const msg = (await t.ctx.db.query<{ text: string; delivery: string }>(`SELECT text, delivery FROM messages WHERE conversation_id = 'conv_track' ORDER BY id DESC LIMIT 1`)).rows[0];
     assert.ok(msg.text.includes(r.link) && msg.delivery === 'sent');
     assert.ok(body<D>(await t.admin('GET', `/admin/orders/${o.id}`)).order.tracking_sent_at);
+
+    // The invoice link too: the storefront's invoice page, with the lines and the money (and nothing for a wrong id).
+    const inv = body<{ invoice: { sms: string; inbox: string; sent: boolean; link: string } }>(await t.admin('POST', `/admin/orders/${o.id}/send-invoice`)).invoice;
+    assert.deepEqual([inv.sent, inv.link], [true, `http://shop.test/invoice/${o.id}`]);
+    assert.ok(decodeURIComponent(texts[texts.length - 1].replace(/\+/g, ' ')).includes('invoice'));
+    const page = body<{ invoice: { display_id: number; items: { title: string }[]; total: string; due: string; shipping_address: string }; store: { name: string } }>(await t.store('GET', `/store/orders/${o.id}/invoice`));
+    assert.deepEqual([page.invoice.items.map((i) => i.title), page.invoice.shipping_address], [['Rope Basket', 'Gift wrap'], 'Kalabagan, Road 2']);
+    assert.ok(body<{ order: { invoice_sent_at: string } }>(await t.admin('GET', `/admin/orders/${o.id}`)).order.invoice_sent_at);
+    assert.equal((await t.store('GET', '/store/orders/ord_NOPE/invoice')).statusCode, 404);
 
     // No SMS gateway and no chat: in bulk it says why it wasn't sent.
     (t.ctx.config.secrets as { smsApiKey?: string }).smsApiKey = undefined;
@@ -458,7 +467,7 @@ describe('website order to delivered', () => {
         items: { id: string; variant_id: string; quantity: number; delivered_quantity: number; returned_quantity: number }[];
         returns: { id: string; status: string; kind: string; write_off: boolean; damaged: boolean; refund_amount: number; replacement_display_id: number | null }[];
         flags: { status: string; resolution_note: string | null }[] };
-      money: { refundable: number }; edit_locks: { items: string | null; correction: boolean };
+      money: { refundable: number; outstanding: number }; edit_locks: { items: string | null; correction: boolean };
     };
     const get = async (id: string) => body<D>(await t.admin('GET', `/admin/orders/${id}`));
     const resolve = (id: string, b: Record<string, unknown>) => t.admin('POST', `/admin/orders/${id}/resolve`, b);
@@ -522,7 +531,8 @@ describe('website order to delivered', () => {
     assert.deepEqual([gd.returns[0].write_off, Number(gd.returns[0].refund_amount)], [true, 600]);
     gd = body<D>(await t.admin('POST', `/admin/returns/${gd.returns[0].id}/receive`, { damaged: true })).order;
     const gm = await get(g.id);
-    assert.deepEqual([gd.returns[0].damaged, gm.money.refundable], [true, Number(gm.order.total) - 600]);
+    // ৳600 back: the bill is ৳600 less and ৳600 refunded, so what they paid matches it (nothing owed either way).
+    assert.deepEqual([gd.returns[0].damaged, gm.money.refundable, gm.money.outstanding], [true, Number(gm.order.total), 0]);
     assert.equal((await variantStock(bowl)).stock_on_hand, bowlBefore); // came back, written off
 
     // The customer returns the bowls (the flag from before): refunded now, resolved.
@@ -530,7 +540,8 @@ describe('website order to delivered', () => {
     body(await resolve(w.id, { outcome: 'take_back', kind: 'unwanted', items: [{ order_item_id: wi[1].id, quantity: 2 }], received: true,
       remedy: 'refund', refund: { amount: 1200, method: 'cash', when: 'now' } }));
     d = await get(w.id);
-    assert.deepEqual([d.order.items[1].returned_quantity, d.order.flags[0].status, d.money.refundable], [2, 'resolved', Number(d.order.total) - 1200]);
+    // ৳1,200 back: the bill down by it and the same refunded; what they paid matches the bill.
+    assert.deepEqual([d.order.items[1].returned_quantity, d.order.flags[0].status, d.money.refundable, d.money.outstanding], [2, 'resolved', Number(d.order.total), 0]);
 
     // At the door, one of the two bowls damaged: they keep the vase and the good bowl (paying the courier ৳1,700 with
     // the delivery), the damaged bowl comes back and its replacement goes out charged (it was never paid for); what
@@ -554,7 +565,8 @@ describe('website order to delivered', () => {
     // Compensation: they keep it, ৳200 back.
     const c = await out(true);
     body(await resolve(c.id, { outcome: 'compensate', amount: 200, method: 'bkash' }));
-    assert.equal((await get(c.id)).money.refundable, Number((await get(c.id)).order.total) - 200);
+    const cc = await get(c.id);
+    assert.deepEqual([cc.money.refundable, cc.money.outstanding], [Number(cc.order.total), 0]); // the bill ৳200 less, ৳200 refunded
 
     // A delivered order entered with the wrong item is corrected: the recorded vase goes back on the shelf, the bowl
     // that really went comes off it; the parcel stays delivered.
@@ -636,7 +648,7 @@ describe('website order to delivered', () => {
     await flag(a);
     assert.equal((await listed(a))?.issue_solved, null); // flagged: not solved yet
     body(await resolve(a, { outcome: 'return', note: 'Called back' }));
-    assert.equal((await get(a)).order.issue_solved?.note, 'Back to work: Called back');
+    assert.equal((await get(a)).order.issue_solved?.note, 'Resolved: Called back');
     assert.equal((await listed(a))?.issue_solved?.type, 'customer_not_answering');
 
     // A return is solved once the goods are back, not while they're coming.
@@ -746,6 +758,184 @@ Flat 3B, Sector 7, Uttara, Dhaka
 
     // A screenshot needs the AI (not configured here).
     assert.equal((await t.admin('POST', '/admin/orders/read-paste', { image: { data: 'aGVsbG8=', media_type: 'image/png' } })).json().error, 'ai_not_configured');
+  });
+
+  it('the edges: a delivery the courier reverses, a booking left at the courier, a courier that can\'t book, a deleted replacement', async () => {
+    const v = (await seedProduct(t, { title: 'Sitalpati Mat', price: 700, stock: 20 })).variants[0].id;
+    type D = { order: { id: string; status: string; stage: string; payment_status: string; replaced_by_order_id: string | null; parcels: { id: string; status: string }[];
+      events: { kind: string; data: Record<string, unknown> }[] }; money: { refundable: number } };
+    const get = async (id: string) => body<D>(await t.admin('GET', `/admin/orders/${id}`));
+    const take = async () => body<D>(await t.admin('POST', '/admin/orders', { source: 'phone', customer: { name: 'Shila', phone: '01755000666' },
+      shipping: { address: 'Rampura, Road 3', district: 'Dhaka' }, items: [{ variant_id: v, quantity: 1 }], shipping_total: 60 })).order.id;
+    const deliver = async () => {
+      const id = await take();
+      const parcel = body<D>(await t.admin('POST', `/admin/orders/${id}/parcels`, {})).order.parcels[0].id;
+      await t.admin('POST', `/admin/parcels/${parcel}/ship`, {});
+      await t.admin('POST', `/admin/parcels/${parcel}/deliver`, {});
+      return { id, parcel };
+    };
+
+    // The courier reverses a delivery on a completed order: the cash it was to collect never came (it comes off); back
+    // with us, it's cancelled with nothing owed either way ...
+    const a = await deliver();
+    assert.equal((await get(a.id)).order.status, 'completed');
+    await t.admin('POST', `/admin/parcels/${a.parcel}/mark_returning`, { reason: 'Courier: returned' });
+    await t.admin('POST', `/admin/parcels/${a.parcel}/receive_return`, { then: 'cancel' });
+    let d = await get(a.id);
+    assert.deepEqual([d.order.status, d.order.payment_status, d.money.refundable], ['cancelled', 'not_paid', 0]);
+    assert.equal(d.order.stage, 'returning'); // its return charge is still to settle
+    // ... or it goes out again, with the cash to collect again.
+    const b = await deliver();
+    await t.admin('POST', `/admin/parcels/${b.parcel}/mark_returning`, { reason: 'Courier: returned' });
+    await t.admin('POST', `/admin/parcels/${b.parcel}/receive_return`, { then: 'resend' });
+    assert.deepEqual([(await get(b.id)).order.status, (await get(b.id)).order.stage], ['confirmed', 'to_pack']);
+    const again = body<{ order: { parcels: { status: string; cod_amount: number }[] } }>(await t.admin('POST', `/admin/orders/${b.id}/parcels`, {})).order.parcels.find((p) => p.status === 'packed')!;
+    assert.equal(Number(again.cod_amount), 760);
+
+    // Cancelling an order booked with a courier says the booking is still there.
+    const c = await take();
+    const cp = body<D>(await t.admin('POST', `/admin/orders/${c}/parcels`, {})).order.parcels[0].id;
+    await t.ctx.db.query(`UPDATE fulfillments SET courier = 'steadfast', consignment_id = 'C777', booked_at = now() WHERE id = $1`, [cp]);
+    body(await t.admin('POST', `/admin/orders/${c}/cancel`, { refund_later: true }));
+    assert.deepEqual((await get(c)).order.events.find((e) => e.kind === 'cancelled')?.data.booking_left, [{ courier: 'steadfast', consignment_id: 'C777' }]);
+
+    // A courier that can't book (switched off) packs nothing.
+    const e = await take();
+    await t.admin('POST', '/admin/settings/couriers', { enabled: { redx: false } });
+    const r = body<{ results: { error?: string }[] }>(await t.admin('POST', '/admin/orders/bulk', { action: 'pack', ids: [e], courier: 'redx' })).results[0];
+    assert.equal(r.error, 'courier_disabled');
+    assert.equal((await get(e)).order.parcels.length, 0);
+
+    // A deleted replacement: the original no longer points at it.
+    const x = await deliver();
+    const item = body<{ order: { items: { id: string }[] } }>(await t.admin('GET', `/admin/orders/${x.id}`)).order.items[0].id;
+    const ex = body<D>(await t.admin('POST', `/admin/orders/${x.id}/resolve`, { outcome: 'take_back', kind: 'exchange', items: [{ order_item_id: item, quantity: 1 }],
+      replacement: { items: [{ variant_id: v, quantity: 1 }], free: true, delivery_charge: 0 } })).order;
+    await t.admin('DELETE', `/admin/orders/${ex.replaced_by_order_id}?confirm=delete%20order`);
+    assert.equal((await get(x.id)).order.replaced_by_order_id, null);
+  });
+
+  it('issues, the common cases: not received (its condition asked when back), cancelled while with the courier, brought back by us, a wrong product put right on the shelf', async () => {
+    const p = await seedProduct(t, { title: 'Kantha Throw', variants: [{ title: 'Red', price: 1500, stock: 10 }, { title: 'Blue', price: 1500, stock: 10 }] });
+    const red = p.variants.find((v) => v.title === 'Red')!.id, blue = p.variants.find((v) => v.title === 'Blue')!.id;
+    type D = { order: { id: string; status: string; stage: string; settled_at: string | null; items: { id: string }[]; parcels: { id: string; status: string; courier_fee: number }[];
+      returns: { id: string; status: string; damaged: boolean }[]; flags: { status: string; resolution_note: string | null }[] } };
+    const get = async (id: string) => body<D>(await t.admin('GET', `/admin/orders/${id}`));
+    const resolve = (id: string, b: Record<string, unknown>) => t.admin('POST', `/admin/orders/${id}/resolve`, b);
+    const stock = async (v: string) => (await variantStock(v)).stock_on_hand;
+    const out = async (qty = 2, deliver = false) => {
+      const id = body<D>(await t.admin('POST', '/admin/orders', { source: 'phone', customer: { name: 'Ruma', phone: '01755000444' }, shipping: { address: 'Mirpur 1', district: 'Dhaka' },
+        items: [{ variant_id: red, quantity: qty }] })).order.id;
+      const parcel = body<D>(await t.admin('POST', `/admin/orders/${id}/parcels`, {})).order.parcels[0].id;
+      await t.admin('POST', `/admin/parcels/${parcel}/ship`, {});
+      if (deliver) await t.admin('POST', `/admin/parcels/${parcel}/deliver`, {});
+      return { id, parcel };
+    };
+    const comingBack = async () => body<{ orders: { id: string }[] }>(await t.admin('GET', '/admin/orders?issue=coming_back&limit=200')).orders.map((o) => o.id);
+
+    // Didn't receive it: it comes back (in Issues → Coming back); received with one of the two damaged, that one is
+    // written off and the order is cancelled.
+    const a = await out(2);
+    await t.admin('POST', `/admin/orders/${a.id}/flags`, { type: 'courier_issue', note: 'Customer says never ordered' });
+    const before = await stock(red);
+    body(await resolve(a.id, { outcome: 'send_back', reason: 'denied', note: 'Says never ordered' }));
+    let d = await get(a.id);
+    assert.equal(d.order.stage, 'returning');
+    assert.equal(d.order.flags[0].resolution_note, 'Didn\'t receive it: coming back: Says never ordered');
+    assert.ok((await comingBack()).includes(a.id));
+    const item = d.order.items[0].id;
+    body(await t.admin('POST', `/admin/parcels/${a.parcel}/receive_return`, { then: 'cancel', damaged: [{ order_item_id: item, quantity: 1 }] }));
+    d = await get(a.id);
+    assert.equal(d.order.status, 'cancelled');
+    assert.equal(await stock(red), before + 1); // two back, one written off
+    assert.ok(!(await comingBack()).includes(a.id));
+
+    // Cancelled while it's with the courier: it comes back first, cancelled when received (all good).
+    const b = await out(1);
+    body(await resolve(b.id, { outcome: 'cancel', note: 'Customer called to cancel' }));
+    assert.deepEqual([(await get(b.id)).order.status, (await get(b.id)).order.stage], ['confirmed', 'returning']);
+    const sb = await stock(red);
+    body(await t.admin('POST', `/admin/parcels/${b.parcel}/receive_return`, { then: 'cancel', damaged: false }));
+    assert.deepEqual([(await get(b.id)).order.status, await stock(red)], ['cancelled', sb + 1]);
+
+    // Brought back by us (our own delivery didn't go through): the trip's cost, the goods back, cancelled and settled.
+    const c = await out(2);
+    const sc = await stock(red);
+    body(await resolve(c.id, { outcome: 'handled', how: 'returned', cost: 120, damaged: true, note: 'Nobody home twice' }));
+    d = await get(c.id);
+    assert.deepEqual([d.order.status, !!d.order.settled_at, Number(d.order.parcels[0].courier_fee)], ['cancelled', true, 120]);
+    assert.equal(await stock(red), sc); // both back and both written off
+    // Delivered by us still works (the new name for it).
+    const e = await out(1);
+    body(await resolve(e.id, { outcome: 'handled', how: 'delivered', cost: 80 }));
+    assert.equal((await get(e.id)).order.parcels[0].status, 'delivered');
+
+    // Wrong product sent: they ordered red, got blue. Exchanged: the shelf first says blue left and red didn't; blue
+    // comes back (as blue), the red replacement goes out.
+    const w = await out(1, true);
+    const [r0, b0] = [await stock(red), await stock(blue)];
+    const wi = (await get(w.id)).order.items[0].id;
+    body(await resolve(w.id, { outcome: 'take_back', kind: 'wrong_item', items: [{ order_item_id: wi, quantity: 1, sent_variant_id: blue }],
+      replacement: { items: [{ variant_id: red, quantity: 1 }], free: true, delivery_charge: 0 } }));
+    assert.deepEqual([await stock(red), await stock(blue)], [r0 + 1, b0 - 1]);
+    const ret = (await get(w.id)).order.returns[0].id;
+    body(await t.admin('POST', `/admin/returns/${ret}/receive`, { damaged: false }));
+    assert.deepEqual([await stock(red), await stock(blue)], [r0 + 1, b0]); // blue back on the shelf; red out once the replacement ships
+    // They keep the wrong one (money back instead): the shelf still follows what really left.
+    const k = await out(1, true);
+    const [r1, b1] = [await stock(red), await stock(blue)];
+    const ki = (await get(k.id)).order.items[0].id;
+    body(await resolve(k.id, { outcome: 'take_back', kind: 'wrong_item', items: [], kept_wrong: [{ order_item_id: ki, quantity: 1, sent_variant_id: blue }],
+      refund: { amount: 200, method: 'bkash', when: 'now' } }));
+    assert.deepEqual([await stock(red), await stock(blue)], [r1 + 1, b1 - 1]);
+  });
+
+  it('a mixed case, item by item: kept with compensation, returned, exchanged, resent; each product\'s journey followed', async () => {
+    const a = (await seedProduct(t, { title: 'Pottery Plate', price: 500, stock: 10 })).variants[0].id;
+    const b = (await seedProduct(t, { title: 'Pottery Bowl', price: 400, stock: 10 })).variants[0].id;
+    const c = (await seedProduct(t, { title: 'Pottery Cup', price: 300, stock: 10 })).variants[0].id;
+    type Step = { kind: string; quantity: number; status?: string; damaged?: number; resend?: boolean; display_id?: number; stage?: string };
+    type D = { order: { id: string; items: { id: string; variant_id: string }[]; returns: { id: string }[]; replaced_by_order_id: string | null;
+      journey: { open: boolean; items: { id: string; steps: Step[] }[]; money: { kind: string; amount: number; note: string | null }[] } } };
+    const get = async (id: string) => body<D>(await t.admin('GET', `/admin/orders/${id}`)).order;
+    const id = body<D>(await t.admin('POST', '/admin/orders', { source: 'phone', customer: { name: 'Nadia', phone: '01755000555' }, shipping: { address: 'Lalmatia', district: 'Dhaka' },
+      items: [{ variant_id: a, quantity: 2 }, { variant_id: b, quantity: 1 }, { variant_id: c, quantity: 1 }] })).order.id;
+    const parcel = body<{ order: { parcels: { id: string }[] } }>(await t.admin('POST', `/admin/orders/${id}/parcels`, {})).order.parcels[0].id;
+    await t.admin('POST', `/admin/parcels/${parcel}/ship`, {});
+    await t.admin('POST', `/admin/parcels/${parcel}/deliver`, {});
+    const [ia, ib, ic] = (await get(id)).items.map((i) => i.id);
+    const cupBefore = (await variantStock(c)).stock_on_hand;
+
+    // Plates: one kept (৳100 for it), one sent back. Bowl: exchanged for a good one. Cup: a new one sent, the broken one kept.
+    body(await t.admin('POST', `/admin/orders/${id}/resolve`, { outcome: 'take_back', kind: 'damaged', write_off: true,
+      items: [{ order_item_id: ia, quantity: 1 }, { order_item_id: ib, quantity: 1 }],
+      replacement: { free: true, delivery_charge: 0, items: [{ variant_id: b, quantity: 1, replaces_item_id: ib }, { variant_id: c, quantity: 1, replaces_item_id: ic }] },
+      refund: { amount: 500, method: 'bkash', when: 'on_receipt' }, compensation: { amount: 100, method: 'bkash' } }));
+    let o = await get(id);
+    const steps = (item: string) => o.journey.items.find((i) => i.id === item)!.steps.map((x) => `${x.kind}:${x.quantity}${x.status && x.kind !== 'replacement' ? `:${x.status}` : ''}${x.resend !== undefined ? `:${x.resend ? 'resend' : 'exchange'}` : ''}`);
+    assert.equal(o.journey.open, true);
+    assert.deepEqual(steps(ia), ['kept:1', 'returned:1:coming']);
+    assert.deepEqual(steps(ib), ['returned:1:coming', 'replacement:1:exchange']);
+    assert.deepEqual(steps(ic), ['kept:1', 'replacement:1:resend']);
+    assert.ok(o.journey.money.some((m) => m.note === 'Compensation (they keep it)' && m.amount === 100));
+    // Fully paid, ৳100 back: the bill is ৳100 less and ৳100 refunded; nothing shows as owed.
+    const money = body<{ money: { outstanding: number } }>(await t.admin('GET', `/admin/orders/${id}`)).money;
+    assert.equal(money.outstanding, 0);
+    // The replacement order's lines name what they replace; the kept cup didn't move the shelf.
+    const repl = body<{ order: { items: { replaces_item_id: string | null }[] } }>(await t.admin('GET', `/admin/orders/${o.replaced_by_order_id}`)).order;
+    assert.deepEqual(repl.items.map((i) => i.replaces_item_id), [ib, ic]);
+    assert.equal((await variantStock(c)).stock_on_hand, cupBefore);
+
+    // In Issues → Cases, open first, with the journey.
+    const cases = body<{ orders: { id: string; journey?: { open: boolean } }[] }>(await t.admin('GET', '/admin/orders?issue=cases&limit=200')).orders;
+    assert.equal(cases.find((x) => x.id === id)?.journey?.open, true);
+
+    // The plate and the old bowl arrive: the plate damaged (written off), the bowl fine.
+    body(await t.admin('POST', `/admin/returns/${o.returns[0].id}/receive`, { damaged: [{ order_item_id: ia, quantity: 1 }] }));
+    o = await get(id);
+    const plate = o.journey.items.find((i) => i.id === ia)!.steps.find((x) => x.kind === 'returned')!;
+    const bowl = o.journey.items.find((i) => i.id === ib)!.steps.find((x) => x.kind === 'returned')!;
+    assert.deepEqual([plate.status, plate.damaged, bowl.status, bowl.damaged], ['back', 1, 'back', 0]);
   });
 
   it('bulk confirm reports one result per order', async () => {

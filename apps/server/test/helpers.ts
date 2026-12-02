@@ -76,3 +76,17 @@ export const body = <T = Record<string, unknown>>(r: LightMyRequestResponse): T 
   if (r.statusCode >= 400) throw new Error(`HTTP ${r.statusCode}: ${r.body}`);
   return r.json() as T;
 };
+
+// Edit order as the Edit order window does it: the whole order as it should be, with a change made to it.
+type Whole = { customer: { name: string; phone: string; alt_phone: string | null }; shipping: { address: string; area: string | null; district: string };
+  items: { variant_id: string | null; quantity: number; unit_price: number; title?: string }[]; shipping_total: number; discount_total: number; billing?: unknown };
+export async function editOrder(t: TestApp, id: string, change: (o: Whole) => Whole) {
+  const o = body<{ order: Record<string, any> }>(await t.admin('GET', `/admin/orders/${id}`)).order;
+  const whole: Whole = {
+    customer: { name: o.customer_name, phone: o.customer_phone, alt_phone: o.customer_alt_phone },
+    shipping: { address: o.shipping_address, area: o.shipping_area, district: o.shipping_district },
+    items: o.items.map((i: Record<string, any>) => ({ variant_id: i.variant_id, quantity: i.quantity, unit_price: Number(i.unit_price), ...(i.variant_id ? {} : { title: i.title }) })),
+    shipping_total: Number(o.shipping_total), discount_total: Number(o.discount_total),
+  };
+  return t.admin('POST', `/admin/orders/${id}/update`, change(whole));
+}

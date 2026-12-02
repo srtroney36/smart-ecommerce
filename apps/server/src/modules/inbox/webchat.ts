@@ -10,6 +10,7 @@ import { forbidden, unauthorized } from '../../lib/errors.ts';
 import { newToken } from '../../lib/ids.ts';
 import { normalizePhone } from '../../lib/phone.ts';
 import { parse } from '../../http.ts';
+import { openStream } from '../live.ts';
 import { deliverAndRecord, linkCustomerByPhone, recordInbound } from './service.ts';
 
 const sign = (ctx: Ctx, visitor: string) => `${visitor}.${hmacSha256(ctx.config.cookieSecret, `webchat:${visitor}`).slice(0, 32)}`;
@@ -88,9 +89,6 @@ export function registerWebchatRoutes(app: FastifyInstance, ctx: Ctx) {
   app.get('/store/chat/stream', async (req, reply) => {
     await enabled();
     const visitor = visitorOf(ctx, req);
-    reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
-      'Access-Control-Allow-Origin': ctx.config.storefrontUrl });
-    reply.raw.write(': connected\n\n');
     let conv = await convOf(visitor);
     const push = async (messageId: number) => {
       conv ??= await convOf(visitor);
@@ -102,8 +100,7 @@ export function registerWebchatRoutes(app: FastifyInstance, ctx: Ctx) {
       const p = payload as { conversation_id?: string; message_id?: number };
       if ((name === 'message.sent' || name === 'message.received') && p.message_id && (!conv || p.conversation_id === conv)) void push(p.message_id).catch(() => {});
     });
-    const ping = setInterval(() => reply.raw.write(': ping\n\n'), 25_000);
-    req.raw.on('close', () => { off(); clearInterval(ping); });
+    openStream(req, reply, { 'Access-Control-Allow-Origin': ctx.config.storefrontUrl }, off);
     return reply;
   });
 }

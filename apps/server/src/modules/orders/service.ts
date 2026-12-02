@@ -12,9 +12,10 @@ import { applyPromo, canonicalDistrict, deliveryFee, zoneFor, zones } from '../c
 import { findOrCreateCustomer, rememberOrderAddresses } from '../customers/service.ts';
 import { moveStock, release, releaseOrder, reserve, tryReserve } from '../inventory/stock.ts';
 import {
-  allRemaining, derive, guard, holdsStock, isProductionType, outstanding, parcelGuard, refundable, remainingToFulfil,
+  allRemaining, derive, guard, holdsStock, isProductionType, netPaid, outstanding, parcelGuard, refundable, remainingToFulfil,
   type OrderAction, type OrderState, type OrderType, type ParcelAction, type ParcelRow,
 } from './state.ts';
+import { beginStep, dropEmptySteps, noStep } from './steps.ts';
 
 export type Emit = <K extends EventName>(name: K, payload: EventMap[K]) => void;
 
@@ -22,7 +23,11 @@ export type Emit = <K extends EventName>(name: K, payload: EventMap[K]) => void;
 export async function runOrderTx<T>(ctx: Ctx, fn: (tx: Tx, emit: Emit) => Promise<T>): Promise<T> {
   const queued: [EventName, unknown][] = [];
   const emit: Emit = (name, payload) => { queued.push([name, payload]); };
-  const out = await ctx.db.tx((tx) => fn(tx, emit));
+  const out = await ctx.db.tx(async (tx) => {
+    const r = await fn(tx, emit);
+    await dropEmptySteps(tx);
+    return r;
+  });
   for (const [name, payload] of queued) ctx.events.publish(name, payload as never);
   return out;
 }
@@ -46,7 +51,9 @@ export type OrderRow = {
 export async function loadState(tx: Pick<Tx, 'query'>, id: string, lock = true): Promise<{ row: OrderRow; state: OrderState }> {
   const row = (await tx.query<OrderRow>(`SELECT * FROM orders WHERE id = $1 AND deleted_at IS NULL ${lock ? 'FOR UPDATE' : ''}`, [id])).rows[0];
   if (!row) throw notFound('No such order');
-  const items = (await tx.query<OrderState['items'][number]>('SELECT id, quantity, unit_price, returned_quantity, variant_id FROM order_items WHERE order_id = $1 ORDER BY position', [id])).rows;
+  // Locked to be changed: the order as it stands is kept, so this step can be reverted (steps.ts).
+  if (lock) await beginStep(tx, id);
+  const items = (await tx.query<OrderState['items'][number]>('SELECT id, quantity, unit_price, returned_quantity, variant_id, dropped_quantity FROM order_items WHERE order_id = $1 ORDER BY position', [id])).rows;
   const parcels = (await tx.query<{ id: string; status: ParcelRow['status'] }>('SELECT id, status FROM fulfillments WHERE order_id = $1 ORDER BY created_at', [id])).rows;
   const pitems = (await tx.query<{ fulfillment_id: string; order_item_id: string; quantity: number }>(
     'SELECT fi.fulfillment_id, fi.order_item_id, fi.quantity FROM fulfillment_items fi JOIN fulfillments f ON f.id = fi.fulfillment_id WHERE f.order_id = $1', [id])).rows;
@@ -192,6 +199,7 @@ export async function createOrder(tx: Tx, input: NewOrder, actor: Actor, emit: E
   }
   const priced = await priceOrder(tx, { ...input, shipping: { ...input.shipping, district } }, customerId);
   const id = newId('order');
+  noStep(tx, id); // being made: there's no "before" to go back to (cancel or delete it instead)
   const placed = input.status !== 'draft';
   const r = await tx.query<{ display_id: number }>(`INSERT INTO orders (id, status, order_type, source, created_via, conversation_id, customer_id, customer_name, customer_phone,
       customer_email, shipping_address, shipping_area, shipping_district, customer_note, payment_method, subtotal, discount_total, shipping_total, total,
@@ -325,12 +333,15 @@ export async function cancelOrder(tx: Tx, id: string, input: { reason?: string |
   if (held - refund > 0 && !input.refund_later) throw conflict('refund_required', `This order holds ৳${held}. Record the refund, or tick "refund later".`, { refundable: held });
   if (refund > 0) await insertTxn(tx, id, 'refund', refund, input.refund_method ?? 'bkash', null, 'Refund on cancellation', actor);
   await releaseOrder(tx, id);
+  // A parcel booked with a courier stays booked there (no courier lets us cancel it from here): said on the timeline.
+  const booked = (await tx.query<{ courier: string; consignment_id: string }>(
+    `SELECT courier, consignment_id FROM fulfillments WHERE order_id = $1 AND status = 'packed' AND consignment_id IS NOT NULL`, [id])).rows;
   await tx.query(`UPDATE fulfillments SET status = 'cancelled', cancelled_at = now() WHERE order_id = $1 AND status = 'packed'`, [id]);
   await tx.query(`UPDATE orders SET status = 'cancelled', cancelled_at = now(), cancel_reason = $2, on_hold = false, expires_at = NULL WHERE id = $1`, [id, input.reason ?? null]);
   // Its open flags end with it (logged, so Issues → Resolved says how).
   const flags = (await tx.query<{ id: string }>(`SELECT id FROM order_flags WHERE order_id = $1 AND status = 'open'`, [id])).rows;
   for (const f of flags) await resolveFlag(tx, f.id, true, input.flag_note ?? `Cancelled${input.reason?.trim() ? `: ${input.reason.trim()}` : ''}`, actor, emit);
-  await addEvent(tx, id, 'cancelled', { reason: input.reason ?? null, refund }, actor);
+  await addEvent(tx, id, 'cancelled', { reason: input.reason ?? null, refund, ...(booked.length ? { booking_left: booked } : {}) }, actor);
   await refresh(tx, id, emit, actor);
   emit('order.cancelled', { order_id: id });
 }
@@ -361,43 +372,18 @@ export async function setProduction(tx: Tx, id: string, to: 'in_production' | 'r
   await refresh(tx, id, emit, actor);
 }
 
-export async function editContact(tx: Tx, id: string, b: { customer_name?: string; customer_phone?: string; customer_email?: string | null;
-  shipping_address?: string; shipping_area?: string | null; shipping_district?: string; customer_note?: string | null; shipping_total?: number; production_cost?: number; production_freight?: number;
-  billing?: BillingInput | null; customer_alt_phone?: string | null },
-actor: Actor, emit: Emit) {
-  const { row, state } = await loadState(tx, id);
-  refuse(guard(state, 'edit_contact'));
-  const phone = b.customer_phone !== undefined ? normalizePhone(b.customer_phone) : undefined;
-  if (b.customer_phone !== undefined && !phone) throw badRequest('invalid_phone', 'Enter a valid Bangladeshi mobile number');
-  const district = b.shipping_district !== undefined ? canonicalDistrict(b.shipping_district) : undefined;
-  if (b.shipping_district !== undefined && !district) throw badRequest('invalid_district', 'Choose a district');
-  // The delivery charge changes the total: only before anything was paid or shipped.
-  if (b.shipping_total !== undefined && b.shipping_total !== Number(row.shipping_total)) {
-    if (state.parcels.some((p) => p.status !== 'cancelled' && p.status !== 'packed')) throw conflict('locked', 'The delivery charge can\'t change once a parcel has shipped');
-  }
-  const changes: Record<string, unknown> = {};
-  const set = (k: string, v: unknown) => { if (v !== undefined) changes[k] = v; };
-  set('customer_name', b.customer_name?.trim()); set('customer_phone', phone ?? undefined); set('customer_email', b.customer_email);
-  set('shipping_address', b.shipping_address?.trim()); set('shipping_area', b.shipping_area); set('shipping_district', district ?? undefined);
-  if (b.customer_alt_phone !== undefined) set('customer_alt_phone', altPhone(b.customer_alt_phone, phone ?? row.customer_phone));
-  set('customer_note', b.customer_note); set('shipping_total', b.shipping_total); set('production_cost', b.production_cost); set('production_freight', b.production_freight);
-  if (b.billing !== undefined) await setBilling(tx, id, b.billing);
-  const cols = Object.keys(changes);
-  const edited = b.billing !== undefined ? [...cols, 'billing'] : cols;
-  if (!edited.length) return;
-  if (cols.length) await tx.query(`UPDATE orders SET ${cols.map((c, i) => `${c} = $${i + 2}`).join(', ')} WHERE id = $1`, [id, ...cols.map((c) => changes[c])]);
-  if (b.shipping_total !== undefined) await tx.query('UPDATE orders SET total = GREATEST(0, subtotal + shipping_total - discount_total) WHERE id = $1', [id]);
-  if (phone && phone !== row.customer_phone) {
-    const cid = await findOrCreateCustomer(tx, { phone, name: b.customer_name ?? row.customer_name });
-    await tx.query('UPDATE orders SET customer_id = $2 WHERE id = $1', [id, cid]);
-  }
-  await addEvent(tx, id, 'edited', { fields: edited }, actor);
-  await refresh(tx, id, emit, actor);
-}
-
 // Put new lines in place of the old ones: the old stock goes back, the new lines take theirs (as the kind says), and a
 // confirmed order with a line the shelf can't cover goes back to "to confirm".
 async function replaceLines(tx: Tx, id: string, row: OrderRow, lines: Awaited<ReturnType<typeof priceOrder>>['lines'], kind: OrderType) {
+  // A replacement order's lines name what they replace: kept through the edit (the same product, or the only one).
+  const links = (await tx.query<{ variant_id: string | null; title: string; replaces_item_id: string }>(
+    'SELECT variant_id, title, replaces_item_id FROM order_items WHERE order_id = $1 AND replaces_item_id IS NOT NULL ORDER BY position', [id])).rows;
+  const linkFor = (l: { variant: { id: string } | null; title: string }, k: number) => {
+    const i = links.findIndex((x) => (l.variant ? x.variant_id === l.variant.id : !x.variant_id && x.title === l.title));
+    if (i >= 0) return links.splice(i, 1)[0].replaces_item_id;
+    return links.length === 1 && lines.length === 1 && k === 0 ? links.splice(0, 1)[0].replaces_item_id : null;
+  };
+  const keep = lines.map((l, k) => linkFor(l, k));
   await releaseOrder(tx, id);
   await tx.query('DELETE FROM order_items WHERE order_id = $1', [id]);
   let unallocated = 0;
@@ -406,23 +392,12 @@ async function replaceLines(tx: Tx, id: string, row: OrderRow, lines: Awaited<Re
     await tx.query(`INSERT INTO order_items (id, order_id, variant_id, product_id, title, variant_title, sku, thumbnail, quantity, unit_price, compare_at_price, position)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
     [itemId, id, l.variant?.id ?? null, l.product_id, l.title, l.variant_title, l.sku, l.thumbnail, l.quantity, l.unit_price, l.compare_at_price, i]);
+    if (keep[i]) await tx.query('UPDATE order_items SET replaces_item_id = $2 WHERE id = $1', [itemId, keep[i]]);
     if (holdsStock(kind) && l.variant
       && !(await holdLine(tx, { order_item_id: itemId, order_id: id, variant_id: l.variant.id, quantity: l.quantity }, false))) unallocated++;
   }
   if (unallocated && row.status === 'confirmed') await tx.query(`UPDATE orders SET status = 'pending', confirmed_at = NULL WHERE id = $1`, [id]);
   return unallocated;
-}
-
-// Replace the items (until it's packed): stock is released and promised again.
-export async function editItems(tx: Tx, id: string, items: NewOrderItem[], actor: Actor, emit: Emit) {
-  const { row, state } = await loadState(tx, id);
-  refuse(guard(state, 'edit_items'));
-  const priced = await priceOrder(tx, { items, shipping: { address: row.shipping_address, district: row.shipping_district }, order_type: row.order_type,
-    shipping_total: Number(row.shipping_total), discount_total: Number(row.discount_total) }, row.customer_id);
-  await replaceLines(tx, id, row, priced.lines, row.order_type);
-  await tx.query('UPDATE orders SET subtotal = $2, total = $3 WHERE id = $1', [id, priced.subtotal, priced.total]);
-  await addEvent(tx, id, 'items_edited', { subtotal: priced.subtotal, total: priced.total }, actor);
-  await refresh(tx, id, emit, actor);
 }
 
 // A delivered order's items, corrected: the lines recorded as sold go back on the shelf (they never left), the corrected
@@ -509,7 +484,9 @@ export async function updateOrder(tx: Tx, id: string, b: OrderUpdate, actor: Act
   const line = (l: { variant_id?: string | null; title?: string; quantity: number; unit_price?: number }) =>
     JSON.stringify([l.variant_id ?? null, l.variant_id ? null : (l.title ?? '').trim(), l.quantity, l.unit_price === undefined ? null : Number(l.unit_price)]);
   const itemsChanged = current.length !== b.items.length || current.some((l, i) => line(l) !== line(b.items[i]));
-  const kind = b.order_type ?? await kindOfItems(tx, b.items);
+  // The kind: as chosen; else, when the items changed (or it was a pre-order and isn't now), what the items make; else as
+  // it was (a product made to order since, or no longer, doesn't change an order nobody touched the items of).
+  const kind = b.order_type ?? (itemsChanged || row.order_type === 'pre_order' ? await kindOfItems(tx, b.items) : row.order_type);
   const relined = itemsChanged || kind !== row.order_type;
   const priced = relined ? await priceOrder(tx, { items: b.items, shipping: { address: b.shipping.address, district }, order_type: kind }, row.customer_id) : null;
   const subtotal = priced ? priced.subtotal : Number(row.subtotal);
@@ -628,9 +605,16 @@ export async function createParcel(tx: Tx, ctx: Ctx, id: string, b: { lines?: { 
     seen.add(l.order_item_id);
     if (!Number.isInteger(l.quantity) || l.quantity <= 0 || l.quantity > left.get(l.order_item_id)!) throw conflict('over_pack', 'More units than are left to pack');
   }
-  // COD for this parcel: what is still owed, less what other parcels on the road will already collect.
+  // COD for this parcel: what is still owed, less what other parcels on the road will already collect. A parcel that
+  // leaves items for later collects only for its own items (and the delivery charge, on the first), so a split
+  // order's cash follows its goods (one refused, the other delivered, the right amount is collected).
   const others = (await tx.query<{ s: number }>(`SELECT COALESCE(sum(cod_amount), 0) AS s FROM fulfillments WHERE order_id = $1 AND status IN ('packed', 'shipped')`, [id])).rows[0].s;
-  const cod = b.cod_amount ?? (row.payment_method === 'cod' || outstanding(state) > 0 ? Math.max(0, outstanding(state) - Number(others)) : 0);
+  const due = row.payment_method === 'cod' || outstanding(state) > 0 ? Math.max(0, outstanding(state) - Number(others)) : 0;
+  const after = [...left].map(([itemId, n]) => n - (lines.find((l) => l.order_item_id === itemId)?.quantity ?? 0));
+  const partial = after.some((n) => n > 0);
+  const firstOut = !state.parcels.some((p) => p.status !== 'cancelled' && p.status !== 'returned');
+  const linesValue = lines.reduce((s, l) => s + Number(state.items.find((i) => i.id === l.order_item_id)?.unit_price ?? 0) * l.quantity, 0) + (firstOut ? Number(row.shipping_total) : 0);
+  const cod = b.cod_amount ?? (partial ? Math.min(due, Math.round(linesValue * 100) / 100) : due);
   const courier = b.courier ?? 'manual';
   const fee = b.courier_fee ?? (courier === 'manual' ? 0 : await courierRate(ctx, courier, row.shipping_district));
   const pid = newId('fulfillment');
@@ -650,6 +634,11 @@ async function loadParcel(tx: Pick<Tx, 'query'>, parcelId: string) {
   return p;
 }
 
+// What came back damaged: every unit (true), none (false / left out), or so many of each line.
+export type Damaged = boolean | { order_item_id: string; quantity: number }[];
+const damagedOf = (d: Damaged | undefined, lines: { order_item_id: string; quantity: number }[]) => new Map(lines.map((l) => [l.order_item_id,
+  d === true ? l.quantity : Array.isArray(d) ? Math.min(l.quantity, Math.max(0, d.filter((x) => x.order_item_id === l.order_item_id).reduce((n, x) => n + x.quantity, 0))) : 0]));
+
 // Units leave the shelf: the reservation turns into a sale movement (ready-stock lines only).
 async function stockOut(tx: Tx, orderType: OrderType, parcelId: string, actor: Actor) {
   if (!holdsStock(orderType)) return;
@@ -663,7 +652,7 @@ async function stockOut(tx: Tx, orderType: OrderType, parcelId: string, actor: A
 }
 
 export async function parcelAction(tx: Tx, parcelId: string, action: ParcelAction,
-  b: { then?: 'cancel' | 'resend'; reason?: string | null; tracking_code?: string | null; note?: string | null; by_courier?: boolean },
+  b: { then?: 'cancel' | 'resend'; reason?: string | null; tracking_code?: string | null; note?: string | null; by_courier?: boolean; damaged?: Damaged },
   actor: Actor, emit: Emit) {
   const p = await loadParcel(tx, parcelId);
   const { row, state } = await loadState(tx, p.order_id);
@@ -690,46 +679,87 @@ export async function parcelAction(tx: Tx, parcelId: string, action: ParcelActio
       emit('order.delivered', { order_id: id, fulfillment_id: parcelId });
       break;
     }
-    case 'mark_returning':
-      // A delivered parcel the courier is bringing back (rare: a partial delivery reversed): its COD stays recorded
-      // until a refund says otherwise.
+    case 'mark_returning': {
       await tx.query(`UPDATE fulfillments SET status = 'returning', returning_at = now(), issue = COALESCE($2, issue) WHERE id = $1`, [parcelId, b.reason ?? null]);
-      await addEvent(tx, id, 'returning', { parcel: parcelId, reason: b.reason ?? null }, actor);
+      // Settled before it turned back: not any more (the trip back has its own charge to enter).
+      await tx.query('UPDATE orders SET settled_at = NULL WHERE id = $1 AND settled_at IS NOT NULL', [id]);
+      // A delivery the courier reversed (delivered, then returned): the cash recorded as collected on it never came, so
+      // it comes off (else sending it again would go out with nothing to collect).
+      const reversed = p.status === 'delivered'
+        ? (await tx.query<{ amount: number }>(`DELETE FROM order_transactions WHERE order_id = $1 AND method = 'cod' AND reference = $2 RETURNING amount::float AS amount`,
+          [id, `cod:${parcelId}`])).rows[0]?.amount ?? 0 : 0;
+      await addEvent(tx, id, 'returning', { parcel: parcelId, reason: b.reason ?? null, ...(reversed ? { cod_reversed: reversed } : {}) }, actor);
       break;
+    }
     case 'receive_return': {
-      // The parcel is physically back: its units go back on the shelf.
+      // The parcel is physically back: its units go back on the shelf, and what came back damaged is written off.
+      const items = (await tx.query<{ order_item_id: string; quantity: number; variant_id: string | null }>(
+        `SELECT fi.order_item_id, fi.quantity, i.variant_id FROM fulfillment_items fi JOIN order_items i ON i.id = fi.order_item_id WHERE fi.fulfillment_id = $1`, [parcelId])).rows;
+      const broken = damagedOf(b.damaged, items);
       if (holdsStock(row.order_type)) {
-        const items = (await tx.query<{ order_item_id: string; quantity: number; variant_id: string | null }>(
-          `SELECT fi.order_item_id, fi.quantity, i.variant_id FROM fulfillment_items fi JOIN order_items i ON i.id = fi.order_item_id WHERE fi.fulfillment_id = $1`, [parcelId])).rows;
         for (const it of items) {
           if (!it.variant_id) continue;
           await moveStock(tx, { variant_id: it.variant_id, delta: it.quantity, reason: 'sale_reversed', ref_type: 'order_item', ref_id: it.order_item_id, actor_id: actor.id });
+          const d = broken.get(it.order_item_id) ?? 0;
+          if (d > 0) await moveStock(tx, { variant_id: it.variant_id, delta: -d, reason: 'damage', ref_type: 'fulfillment', ref_id: parcelId, note: 'Came back damaged', actor_id: actor.id });
           // Sending it again: promise the units to this order once more.
           if (b.then === 'resend') await reserve(tx, { order_item_id: it.order_item_id, order_id: id, variant_id: it.variant_id, quantity: it.quantity, force: true });
         }
       }
       await tx.query(`UPDATE fulfillments SET status = 'returned', returned_at = now() WHERE id = $1`, [parcelId]);
+      for (const [itemId, d] of broken) if (d > 0) await tx.query('UPDATE fulfillment_items SET damaged_quantity = $3 WHERE fulfillment_id = $1 AND order_item_id = $2', [parcelId, itemId, d]);
+      // A completed order (the courier reversed a delivery) with nothing left delivered is open again, so it can be
+      // cancelled (any money taken shows as owed back) or sent again.
+      if (row.status === 'completed' && !state.parcels.some((x) => x.id !== parcelId && x.status === 'delivered')) {
+        await tx.query(`UPDATE orders SET status = 'confirmed', completed_at = NULL WHERE id = $1`, [id]);
+      }
       if (b.then === 'resend') await tx.query('UPDATE orders SET settled_at = NULL WHERE id = $1', [id]);
-      await addEvent(tx, id, 'return_received', { parcel: parcelId, then: b.then ?? 'cancel' }, actor);
+      await addEvent(tx, id, 'return_received', { parcel: parcelId, then: b.then ?? 'cancel', damaged: [...broken.values()].reduce((n, x) => n + x, 0) }, actor);
       // The courier's "receive it when it is back" flag is done once it's back.
       const cf = (await tx.query<{ id: string }>(`SELECT id FROM order_flags WHERE order_id = $1 AND status = 'open' AND type = 'courier_issue' AND source = 'courier'`, [id])).rows;
       for (const f of cf) await resolveFlag(tx, f.id, true, b.then === 'resend' ? 'Parcel back with us: sending it again' : 'Parcel back with us', actor, emit);
       await refresh(tx, id, emit, actor);
       if ((b.then ?? 'cancel') === 'cancel') {
         const { state: s2 } = await loadState(tx, id);
-        if (s2.status !== 'cancelled' && s2.status !== 'completed' && !s2.parcels.some((x) => x.status === 'shipped' || x.status === 'returning' || x.status === 'delivered')) {
-          await cancelOrder(tx, id, { reason: b.reason ?? 'Returned to us (not delivered)', refund_later: true }, actor, emit);
+        if (s2.status !== 'cancelled') {
+          // Nothing else went or is going to them: the order is cancelled. Otherwise these units are taken off it.
+          if (!s2.parcels.some((x) => x.status === 'shipped' || x.status === 'returning' || x.status === 'delivered')) {
+            if (s2.status !== 'completed') await cancelOrder(tx, id, { reason: b.reason ?? 'Returned to us (not delivered)', refund_later: true }, actor, emit);
+          } else {
+            await dropUnits(tx, id, items, actor, emit);
+          }
         }
       }
       return;
     }
-    case 'cancel':
+    case 'cancel': {
+      const f = (await tx.query<{ courier: string; consignment_id: string | null }>('SELECT courier, consignment_id FROM fulfillments WHERE id = $1', [parcelId])).rows[0];
       await tx.query(`UPDATE fulfillments SET status = 'cancelled', cancelled_at = now() WHERE id = $1`, [parcelId]);
-      await addEvent(tx, id, 'parcel_cancelled', { parcel: parcelId }, actor);
+      await addEvent(tx, id, 'parcel_cancelled', { parcel: parcelId, ...(f.consignment_id ? { booking_left: [f] } : {}) }, actor);
       break;
+    }
   }
   await refresh(tx, id, emit, actor);
   if (action === 'deliver') await autoSettle(tx, id, actor);
+}
+
+// Units that came back undelivered and aren't going out again, while the rest of the order was (or is being)
+// delivered: off the order, and off the bill (what was paid above it shows as refundable).
+async function dropUnits(tx: Tx, id: string, lines: { order_item_id: string; quantity: number }[], actor: Actor, emit: Emit) {
+  const { row } = await loadState(tx, id);
+  let less = 0, units = 0;
+  for (const l of lines) {
+    const it = (await tx.query<{ quantity: number; dropped_quantity: number; unit_price: string }>('SELECT quantity, dropped_quantity, unit_price FROM order_items WHERE id = $1', [l.order_item_id])).rows[0];
+    const n = Math.min(l.quantity, it.quantity - it.dropped_quantity);
+    if (n <= 0) continue;
+    await tx.query('UPDATE order_items SET dropped_quantity = dropped_quantity + $2 WHERE id = $1', [l.order_item_id, n]);
+    less += Number(it.unit_price) * n; units += n;
+  }
+  if (!units) return;
+  less = Math.round(less * 100) / 100;
+  await tx.query(`UPDATE orders SET subtotal = GREATEST(0, subtotal - $2), total = GREATEST(0, subtotal - $2 + shipping_total - discount_total) WHERE id = $1`, [id, less]);
+  await addEvent(tx, id, 'units_dropped', { units, amount: less, total_from: Number(row.total) }, actor);
+  await refresh(tx, id, emit, actor);
 }
 
 // ---------------------------------------------------------------- settling
@@ -774,8 +804,10 @@ async function autoSettle(tx: Tx, id: string, actor: Actor) {
 // ---------------------------------------------------------------- after a delivery
 
 export type ReturnKind = 'unwanted' | 'wrong_item' | 'damaged' | 'exchange' | 'other';
-export async function createReturn(tx: Tx, id: string, b: { items: { order_item_id: string; quantity: number }[]; reason?: string | null; fault: 'customer' | 'shop' | 'courier' | 'none';
-  return_shipping_cost?: number; customer_paid?: number; note?: string | null; receive_now?: boolean; damaged?: boolean; refund?: { amount: number; method: string } | null;
+// Goods coming back from a delivered order (the resolve center's take back): kept open until they arrive, or received
+// at once; money planned for when they're back is given then (receiveReturn).
+export async function createReturn(tx: Tx, id: string, b: { items: { order_item_id: string; quantity: number; variant_id?: string | null }[]; reason?: string | null; fault: 'customer' | 'shop' | 'courier' | 'none';
+  return_shipping_cost?: number; customer_paid?: number; note?: string | null; receive_now?: boolean; damaged?: Damaged;
   kind?: ReturnKind; write_off?: boolean; refund_on_receipt?: { amount: number; method: string } | null },
 actor: Actor, emit: Emit) {
   const { state } = await loadState(tx, id);
@@ -796,29 +828,34 @@ actor: Actor, emit: Emit) {
   [rid, id, b.reason ?? null, b.fault, JSON.stringify(b.items), b.return_shipping_cost ?? 0, b.customer_paid ?? 0, b.note ?? null, actor.id,
     b.kind ?? 'other', !!b.write_off, later?.amount ?? 0, later?.method ?? null]);
   await addEvent(tx, id, 'return_requested', { return: rid, units: b.items.reduce((s, l) => s + l.quantity, 0), fault: b.fault, kind: b.kind ?? 'other' }, actor);
-  if (b.receive_now) await receiveReturn(tx, rid, { damaged: !!(b.damaged || b.write_off) }, actor, emit);
-  if (b.refund && b.refund.amount > 0) await recordRefund(tx, id, { amount: b.refund.amount, method: b.refund.method, note: 'Refund for returned goods' }, actor, emit);
+  if (b.receive_now) await receiveReturn(tx, rid, { damaged: b.damaged ?? !!b.write_off }, actor, emit);
   await refresh(tx, id, emit, actor);
   return rid;
 }
 
-export async function receiveReturn(tx: Tx, returnId: string, b: { damaged: boolean }, actor: Actor, emit: Emit) {
-  const r = (await tx.query<{ id: string; order_id: string; status: string; items: { order_item_id: string; quantity: number }[]; refund_amount: number; refund_method: string | null }>(
+export async function receiveReturn(tx: Tx, returnId: string, b: { damaged: Damaged }, actor: Actor, emit: Emit) {
+  const r = (await tx.query<{ id: string; order_id: string; status: string; items: { order_item_id: string; quantity: number; variant_id?: string | null }[]; refund_amount: number; refund_method: string | null }>(
     'SELECT id, order_id, status, items, refund_amount::float AS refund_amount, refund_method FROM order_returns WHERE id = $1 FOR UPDATE', [returnId])).rows[0];
   if (!r) throw notFound('No such return');
   if (r.status !== 'requested') throw conflict('already_received', 'This return was already received or cancelled');
   const { row } = await loadState(tx, r.order_id);
+  const broken = damagedOf(b.damaged, r.items);
   for (const l of r.items) {
     const it = (await tx.query<{ variant_id: string | null }>('SELECT variant_id FROM order_items WHERE id = $1', [l.order_item_id])).rows[0];
     await tx.query('UPDATE order_items SET returned_quantity = returned_quantity + $2 WHERE id = $1', [l.order_item_id, l.quantity]);
-    if (!holdsStock(row.order_type) || !it?.variant_id) continue;
+    // What physically comes back: the line's product, or (a wrong item sent) what was really sent.
+    const variant = l.variant_id ?? it?.variant_id;
+    if (!holdsStock(row.order_type) || !variant) continue;
     // Received first (they physically exist and their cost comes off the sale) ...
-    await moveStock(tx, { variant_id: it.variant_id, delta: l.quantity, reason: 'return', ref_type: 'order_item', ref_id: l.order_item_id, actor_id: actor.id });
+    await moveStock(tx, { variant_id: variant, delta: l.quantity, reason: 'return', ref_type: 'order_item', ref_id: l.order_item_id, actor_id: actor.id });
     // ... then written off if they arrived broken, so the loss reads as damage, not as a phantom sale.
-    if (b.damaged) await moveStock(tx, { variant_id: it.variant_id, delta: -l.quantity, reason: 'damage', ref_type: 'return', ref_id: returnId, note: 'Returned damaged', actor_id: actor.id });
+    const d = broken.get(l.order_item_id) ?? 0;
+    if (d > 0) await moveStock(tx, { variant_id: variant, delta: -d, reason: 'damage', ref_type: 'return', ref_id: returnId, note: 'Returned damaged', actor_id: actor.id });
   }
-  await tx.query(`UPDATE order_returns SET status = 'received', received_at = now(), damaged = $2 WHERE id = $1`, [returnId, b.damaged]);
-  await addEvent(tx, r.order_id, 'return_received', { return: returnId, damaged: b.damaged }, actor);
+  const units = [...broken.values()].reduce((n, x) => n + x, 0);
+  await tx.query(`UPDATE order_returns SET status = 'received', received_at = now(), damaged = $2, items = $3 WHERE id = $1`,
+    [returnId, units > 0, JSON.stringify(r.items.map((l) => ({ ...l, damaged: broken.get(l.order_item_id) ?? 0 })))]);
+  await addEvent(tx, r.order_id, 'return_received', { return: returnId, damaged: units }, actor);
   await refresh(tx, r.order_id, emit, actor);
   // The money promised for when it's back: off what they still owe, the rest refunded.
   if (r.refund_amount > 0) {
@@ -827,23 +864,40 @@ export async function receiveReturn(tx: Tx, returnId: string, b: { damaged: bool
   }
 }
 
-// Money back to a customer: first off what they still owe (the bill goes down), then the rest refunded, up to what
-// they paid. Returns how it went.
+// We sent the wrong product: the line's product never left the shelf (back in stock), what was sent did (out of
+// stock), so the shelf matches what really happened. Its own return then brings back what was sent.
+export async function recordWrongItems(tx: Tx, id: string, lines: { order_item_id: string; quantity: number; sent_variant_id: string }[], actor: Actor) {
+  const { row } = await loadState(tx, id);
+  if (!holdsStock(row.order_type) || !lines.length) return 0;
+  let n = 0;
+  for (const l of lines) {
+    const it = (await tx.query<{ variant_id: string | null; title: string }>('SELECT variant_id, title FROM order_items WHERE id = $1 AND order_id = $2', [l.order_item_id, id])).rows[0];
+    if (!it?.variant_id || it.variant_id === l.sent_variant_id || l.quantity <= 0) continue;
+    const ok = (await tx.query('SELECT 1 FROM variants WHERE id = $1 AND deleted_at IS NULL', [l.sent_variant_id])).rows[0];
+    if (!ok) throw badRequest('unknown_variant', 'The product they got isn\'t in the catalog');
+    await moveStock(tx, { variant_id: it.variant_id, delta: l.quantity, reason: 'sale_reversed', ref_type: 'order_item', ref_id: l.order_item_id, note: 'Wrong item sent: this one never left', actor_id: actor.id });
+    await moveStock(tx, { variant_id: l.sent_variant_id, delta: -l.quantity, reason: 'sale', ref_type: 'order_item', ref_id: l.order_item_id, note: `Sent by mistake (order #${row.display_id})`, actor_id: actor.id });
+    n += l.quantity;
+  }
+  if (n) await addEvent(tx, id, 'wrong_item_recorded', { units: n }, actor);
+  return n;
+}
+
+// Money back to a customer: the bill goes down by it (the order is worth that much less), and what they already paid
+// above the new bill is refunded. So nothing they're given back is ever left showing as owed. Returns how it went: the
+// part taken off what they still owed, and the part refunded.
 export async function giveBack(tx: Tx, id: string, amount: number, method: string, note: string, actor: Actor, emit: Emit) {
   const { state } = await loadState(tx, id);
-  const credit = Math.round(Math.min(amount, outstanding(state)) * 100) / 100;
-  if (credit > 0) {
-    await tx.query('UPDATE orders SET discount_total = discount_total + $2, total = GREATEST(0, total - $2) WHERE id = $1', [id, credit]);
-    await addEvent(tx, id, 'credited', { amount: credit, note }, actor);
-    await refresh(tx, id, emit, actor);
-  }
-  let refunded = 0;
-  const rest = Math.round((amount - credit) * 100) / 100;
-  if (rest > 0) {
-    const { state: after } = await loadState(tx, id);
-    refunded = Math.min(rest, refundable(after));
-    if (refunded > 0) await recordRefund(tx, id, { amount: refunded, method, note }, actor, emit);
-  }
+  const cut = Math.round(Math.min(amount, state.total) * 100) / 100;
+  if (cut <= 0) return { credit: 0, refunded: 0 };
+  const newTotal = Math.round((state.total - cut) * 100) / 100;
+  // Paid above the new bill comes back (no more than this, nor than may be refunded).
+  const refunded = Math.round(Math.max(0, Math.min(cut, netPaid(state) - newTotal, refundable(state))) * 100) / 100;
+  const credit = Math.round((cut - refunded) * 100) / 100;
+  await tx.query('UPDATE orders SET discount_total = discount_total + $2, total = GREATEST(0, total - $2) WHERE id = $1', [id, cut]);
+  if (credit > 0) await addEvent(tx, id, 'credited', { amount: credit, note }, actor);
+  await refresh(tx, id, emit, actor);
+  if (refunded > 0) await recordRefund(tx, id, { amount: refunded, method, note }, actor, emit);
   return { credit, refunded };
 }
 
@@ -854,26 +908,6 @@ export async function cancelReturn(tx: Tx, returnId: string, actor: Actor, emit:
   await tx.query(`UPDATE order_returns SET status = 'cancelled' WHERE id = $1`, [returnId]);
   await addEvent(tx, r.order_id, 'return_cancelled', { return: returnId }, actor);
   await refresh(tx, r.order_id, emit, actor);
-}
-
-// We sent the wrong thing (or the customer wants another size): the replacement ships as its own order, linked
-// both ways, so each parcel keeps its own courier cost. The shop's fault: no charge for the replacement.
-export async function exchangeOrder(tx: Tx, id: string, b: { items: NewOrderItem[]; fault: 'customer' | 'shop' | 'courier' | 'none'; charge_delivery?: boolean; note?: string | null;
-  return_items?: { order_item_id: string; quantity: number }[] }, actor: Actor, emit: Emit) {
-  const { row, state } = await loadState(tx, id);
-  refuse(guard(state, 'exchange'));
-  if (b.return_items?.length) await createReturn(tx, id, { items: b.return_items, fault: b.fault, reason: 'Exchange', note: b.note }, actor, emit);
-  const shopPays = b.fault === 'shop' || b.fault === 'courier';
-  const items = shopPays ? b.items.map((i) => ({ ...i, unit_price: 0 })) : b.items;
-  const repl = await createOrder(tx, {
-    status: 'confirmed', source: row.source as NewOrder['source'], created_via: 'staff',
-    customer: { name: row.customer_name, phone: row.customer_phone, email: row.customer_email },
-    shipping: { address: row.shipping_address, area: row.shipping_area, district: row.shipping_district },
-    payment_method: 'cod', items, shipping_total: b.charge_delivery === false || shopPays ? 0 : undefined,
-    customer_note: b.note ?? `Exchange for order #${row.display_id}`, replaces_order_id: id,
-  }, actor, emit);
-  await addEvent(tx, id, 'exchanged', { replacement: repl.id, replacement_display_id: repl.display_id, fault: b.fault }, actor);
-  return repl;
 }
 
 // ---------------------------------------------------------------- order care
@@ -934,5 +968,8 @@ export async function deleteOrder(tx: Tx, id: string, actor: Actor) {
     if (m.delta !== 0) await moveStock(tx, { variant_id: m.variant_id, delta: -m.delta, reason: 'adjustment', ref_type: 'order_deleted', ref_id: id, note: 'Order deleted', actor_id: actor.id });
   }
   await tx.query(`UPDATE orders SET deleted_at = now() WHERE id = $1`, [id]);
+  // An exchange's other side no longer points at it.
+  await tx.query('UPDATE orders SET replaced_by_order_id = NULL WHERE replaced_by_order_id = $1', [id]);
+  await tx.query('UPDATE order_returns SET replacement_order_id = NULL WHERE replacement_order_id = $1', [id]);
   await tx.query(`INSERT INTO audit_log (actor_id, actor_name, action, entity, entity_id) VALUES ($1, $2, 'order.deleted', 'order', $3)`, [actor.id, actor.name, id]);
 }

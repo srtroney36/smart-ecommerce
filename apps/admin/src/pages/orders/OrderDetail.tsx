@@ -14,6 +14,10 @@ import { ResolveModal } from './ResolveModal.tsx';
 import { DeliveryTimingModal, HoldModal } from './OrderModals.tsx';
 import { TIMING_TONE, timingBadge } from './timing.ts';
 import { useEditOrder } from './EditOrderDialog.tsx';
+import { PrintDialog, PrinterIcon, fromDetail, type DocKind } from './printing.tsx';
+import { ReceiveDialog } from './ReceiveDialog.tsx';
+import { RevertDialog } from './RevertDialog.tsx';
+import { JourneyView, type Journey } from './Journey.tsx';
 import { describeEvent, RETURN_KIND, STAGE_NAME } from './events.ts';
 import { useCrumb } from '../../components/TopBar.tsx';
 
@@ -21,7 +25,8 @@ type Item = { id: string; title: string; variant_title: string | null; sku: stri
   fulfilled_quantity: number; shipped_quantity: number; delivered_quantity: number; returned_quantity: number; variant_id: string | null;
   allocated: boolean; stock_on_hand: number | null; stock_reserved: number | null };
 type Parcel = { id: string; status: string; courier: string; consignment_id: string | null; tracking_code: string | null; tracking_url: string | null; courier_status: string | null;
-  issue: string | null; cod_amount: number | null; courier_fee: number; packed_at: string; shipped_at: string | null; delivered_at: string | null; actions: string[] };
+  issue: string | null; cod_amount: number | null; courier_fee: number; packed_at: string; shipped_at: string | null; delivered_at: string | null; actions: string[];
+  items: { order_item_id: string; quantity: number }[] };
 type Detail = {
   order: Record<string, any> & { id: string; display_id: number; status: string; payment_status: string; fulfillment_status: string; payment_method: string; items: Item[]; parcels: Parcel[];
     transactions: { id: string; kind: string; amount: number; method: string; reference: string | null; note: string | null; at: string }[];
@@ -30,7 +35,8 @@ type Detail = {
       replacement_order_id: string | null; replacement_display_id: number | null; replacement_stage: string | null }[];
     flags: { id: string; type: string; note: string | null; follow_up_on: string | null; status: string; source: string; created_at: string; resolution_note: string | null; resolved_at: string | null }[];
     issue_solved: IssueSolved | null;
-    events: { id: number; kind: string; data: Record<string, any>; actor_name: string | null; at: string }[];
+    journey?: Journey;
+    events: { id: number; kind: string; data: Record<string, any>; actor_name: string | null; at: string; reverted_at?: string | null }[];
     conversation: { id: string; channel: string; name: string } | null };
   actions: string[]; money: { outstanding: number; refundable: number };
   // What Edit order can't change now, and why (null: open).
@@ -65,6 +71,13 @@ export function OrderDetail() {
     mutationFn: () => post<{ tracking: { message: string; sent: boolean } }>(`/admin/orders/${id}/send-tracking`),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ['order', id] }); qc.invalidateQueries({ queryKey: ['orders'] }); },
   });
+  const sendInvoice = useMutation({
+    mutationFn: () => post<{ invoice: { message: string; sent: boolean } }>(`/admin/orders/${id}/send-invoice`),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['order', id] }); qc.invalidateQueries({ queryKey: ['orders'] }); },
+  });
+  const [printKind, setPrintKind] = useState<DocKind | null>(null);
+  const [receiving, setReceiving] = useState(false);
+  const [reverting, setReverting] = useState(false);
   const run = useMutation({
     mutationFn: ({ path, body }: { path: string; body?: unknown }) => post<Detail>(path, body ?? {}),
     onSuccess: (d) => { qc.setQueryData(['order', id], d); qc.invalidateQueries({ queryKey: ['orders'] }); qc.invalidateQueries({ queryKey: ['processing'] }); setModal(null); },
@@ -84,6 +97,7 @@ export function OrderDetail() {
   // Returns and exchanges: once it's with the courier (refused, denied) or delivered.
   const canReturn = can('orders:write') && o.status !== 'cancelled' && (o.parcels as Parcel[]).some((p) => p.status === 'shipped' || p.status === 'delivered');
   const act = (path: string, body?: unknown) => run.mutate({ path, body });
+  const printKinds: DocKind[] = (o.parcels as Parcel[]).some((p) => p.status === 'packed' || p.status === 'shipped') ? ['invoices', 'slips', 'labels'] : ['invoices', 'slips'];
   return (
     <>
       <div className="print:hidden">
@@ -100,7 +114,6 @@ export function OrderDetail() {
           {has('start_production') && <Button onClick={() => act(`/admin/orders/${id}/production`, { to: 'in_production' })}>Start production</Button>}
           {has('production_ready') && <Button variant="primary" onClick={() => setModal('production')}>Production ready</Button>}
           {has('create_parcel') && <Button variant="primary" onClick={() => setModal('pack')}>Pack</Button>}
-          {openFlags.length > 0 && o.status !== 'cancelled' && can('orders:write') && <Button variant="primary" onClick={() => setModal('resolve')}>Resolve…</Button>}
           {canSettle && <Button variant="primary" onClick={() => { run.reset(); setModal('settle'); }}>Settle courier charge</Button>}
           {booked && <Button title={`SMS to ${o.customer_phone}${o.conversation ? ' and a message in the chat' : ''}`} loading={sendTracking.isPending} onClick={() => sendTracking.mutate()}>
             {o.tracking_sent_at ? 'Resend tracking link' : 'Send tracking link'}</Button>}
@@ -109,19 +122,24 @@ export function OrderDetail() {
           {has('hold') && <Button onClick={() => setModal('hold')}>Hold</Button>}
           {has('release_hold') && <Button onClick={() => act(`/admin/orders/${id}/hold`, { hold: false })}>Release hold</Button>}
           {editable && <Button onClick={() => editOrder(id)} title="Edit order (E)"><PencilIcon /> Edit order</Button>}
-          <Button onClick={() => window.print()}>Print invoice</Button>
+          <Button onClick={() => setPrintKind('invoices')} title="Invoice, packing slip or courier label"><PrinterIcon /> Print</Button>
+          {can('orders:write') && !['draft', 'cancelled'].includes(o.status) && <Button loading={sendInvoice.isPending} onClick={() => sendInvoice.mutate()}
+            title={`The invoice link, by SMS to ${o.customer_phone}${o.conversation ? ' and in the chat' : ''}`}>{o.invoice_sent_at ? 'Resend invoice' : 'Send invoice'}</Button>}
+          {o.can_revert && can('orders:write') && <Button variant="ghost" onClick={() => setReverting(true)} title="Undo the last step, as if it never happened (again for the one before)">↶ Revert</Button>}
           {has('cancel') && <Button variant="ghost" className="text-red-600" onClick={() => setModal('cancel')}>Cancel order</Button>}
         </div>} />
       {openFlags.length > 0 && o.status !== 'cancelled' && (
         <div className="no-print mt-2 flex flex-wrap items-center gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 shadow-[inset_4px_0_0_#dc2626]">
           <span className="min-w-0 flex-1 text-sm text-red-800">
             <b>⚑ Flagged, waiting to be resolved.</b> {openFlags.map((f) => `${label(f.type)}${f.note ? `: ${f.note}` : ''}`).join(' · ')}
-            <span className="block text-xs text-red-700/80">Back to work just clears it; a return, exchange, cancellation or direct delivery decides what happens next. It's also in Issues.</span>
+            <span className="block text-xs text-red-700/80">Mark resolved just clears it; not received, a return or exchange, handling it ourselves or cancelling decides what happens next. It's also in Issues.</span>
           </span>
           {can('orders:write') && <Button variant="primary" onClick={() => setModal('resolve')}>Resolve…</Button>}
         </div>
       )}
-      <ErrorNote error={run.error ?? sendTracking.error} />
+      <ErrorNote error={run.error ?? sendTracking.error ?? sendInvoice.error} />
+      {sendInvoice.data && <div className={clsx('mt-2 rounded-lg px-3 py-2 text-sm', sendInvoice.data.invoice.sent ? 'bg-[#EAF9D6] text-[#2F5B06]' : 'bg-amber-50 text-amber-800')}>
+        Invoice: {sendInvoice.data.invoice.message.replace(/^#\d+: /, '')}</div>}
       {sendTracking.data && <div className={clsx('mt-2 rounded-lg px-3 py-2 text-sm', sendTracking.data.tracking.sent ? 'bg-[#EAF9D6] text-[#2F5B06]' : 'bg-amber-50 text-amber-800')}>
         Tracking link: {sendTracking.data.tracking.message.replace(/^#\d+: /, '')}</div>}
       <div className="mt-3 grid gap-4 lg:grid-cols-[1fr_320px]">
@@ -135,8 +153,9 @@ export function OrderDetail() {
                 <div key={i.id} className="flex items-center gap-3 px-4 py-2.5 text-sm">
                   {i.thumbnail ? <img src={i.thumbnail} alt="" className="h-10 w-10 rounded object-cover" /> : <span className="h-10 w-10 rounded bg-slate-100" />}
                   <div className="flex-1"><div>{i.title}{i.variant_title && <span className="text-ink-mute"> · {i.variant_title}</span>}</div>
-                    <div className="text-xs text-ink-mute">{i.sku ?? (i.variant_id ? '' : 'custom item')} {i.delivered_quantity ? `· ${i.delivered_quantity} delivered` : i.shipped_quantity ? `· ${i.shipped_quantity} shipped` : i.fulfilled_quantity ? `· ${i.fulfilled_quantity} packed` : ''}
-                      {i.returned_quantity ? ` · ${i.returned_quantity} returned` : ''}</div>
+                    <div className="text-xs text-ink-mute">{[i.sku ?? (i.variant_id ? null : 'custom item'),
+                      i.delivered_quantity ? `${i.delivered_quantity} delivered` : i.shipped_quantity ? `${i.shipped_quantity} shipped` : i.fulfilled_quantity ? `${i.fulfilled_quantity} packed` : null,
+                      i.returned_quantity ? `${i.returned_quantity} returned` : null].filter(Boolean).join(' · ')}</div>
                     {!i.allocated && <div className="mt-1"><Badge tone={free(i) >= i.quantity ? 'green' : 'orange'}>{free(i) >= i.quantity ? `Unallocated · ${free(i)} free now, allocate` : `Unallocated · ${free(i)} free, needs ${i.quantity}`}</Badge></div>}</div>
                   <div className="tabular-nums">{i.quantity} × {taka(i.unit_price)}</div>
                   <div className="w-24 text-right font-medium tabular-nums">{taka(i.quantity * i.unit_price)}</div>
@@ -154,7 +173,8 @@ export function OrderDetail() {
 
           <Card title="Parcels & delivery" padded={false}>
             {!o.parcels.length ? <p className="p-4 text-sm text-ink-mute">Nothing packed yet.</p> : (
-              <div className="divide-y divide-line">{o.parcels.map((p) => <ParcelRow key={p.id} p={p} items={o.items} busy={run.isPending} act={act} />)}</div>
+              <div className="divide-y divide-line">{o.parcels.map((p) => <ParcelRow key={p.id} p={p} items={o.items} busy={run.isPending} act={act} onRefused={() => setModal('returns')}
+                onLabel={() => setPrintKind('labels')} onReceive={() => setReceiving(true)} />)}</div>
             )}
           </Card>
 
@@ -170,33 +190,20 @@ export function OrderDetail() {
             )}
           </Card>
 
-          {(canReturn || o.returns.length > 0) && (
+          {/* Each product's journey: kept, coming back, back (good or written off), exchanged or resent; and what's open. */}
+          {(canReturn || o.journey?.items.some((i) => i.steps.length)) && (
             <Card title="Returns & exchanges" actions={canReturn ? <Button size="sm" className="no-print" onClick={() => setModal('returns')}>Return or exchange…</Button> : null}>
-              {!o.returns.length ? <p className="text-sm text-ink-mute">None yet. Refused at the door, a wrong or damaged item, or a customer return: start it here.</p> : (
-                <ul className="divide-y divide-line text-sm">{o.returns.map((r) => {
-                  const what = r.items.map((x) => { const i = o.items.find((y) => y.id === x.order_item_id); return `${x.quantity} × ${i ? i.title + (i.variant_title ? ` · ${i.variant_title}` : '') : 'item'}`; }).join(', ');
-                  return (
-                    <li key={r.id} className="space-y-1.5 py-2.5 first:pt-0 last:pb-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Badge tone={r.status === 'received' ? 'green' : r.status === 'cancelled' ? 'grey' : 'orange'}>{r.status === 'requested' ? '↩ Coming back' : r.status === 'received' ? '✓ Received' : 'Cancelled'}</Badge>
-                        <b>{RETURN_KIND[r.kind] ?? (r.reason || 'Return')}</b>
-                        <span className="text-ink-mute">{dateTime(r.received_at ?? r.created_at)}</span>
-                      </div>
-                      <div className="text-ink-soft">{what || 'Nothing comes back'}{r.write_off || r.damaged ? <span className="text-red-600"> · {r.status === 'received' ? 'written off as a loss' : 'to be written off'}</span> : ''}
-                        {Number(r.refund_amount) > 0 && <span> · refund {taka(Number(r.refund_amount))} when it's back</span>}
-                        {Number(r.return_shipping_cost) > 0 && <span className="text-ink-mute"> · trip back {taka(Number(r.return_shipping_cost))}</span>}</div>
-                      {r.replacement_order_id && <div className="text-ink-soft">⇄ Replacement <Link className="font-medium text-brand" to={`/orders/${r.replacement_order_id}`}>#{r.replacement_display_id}</Link>
-                        {r.replacement_stage && <span className="text-ink-mute"> · {STAGE_NAME[r.replacement_stage] ?? label(r.replacement_stage)}</span>}</div>}
-                      {r.note && <div className="text-xs text-ink-mute">{r.note}</div>}
-                      {r.status === 'requested' && can('orders:write') && <div className="no-print flex flex-wrap gap-1.5 pt-0.5">
-                        <Button size="sm" variant="primary" onClick={() => act(`/admin/returns/${r.id}/receive`, { damaged: r.write_off })}>{r.write_off ? 'Received · write off' : 'Received back'}</Button>
-                        {!r.write_off && <Button size="sm" onClick={() => act(`/admin/returns/${r.id}/receive`, { damaged: true })}>Received damaged</Button>}
-                        <Button size="sm" variant="ghost" onClick={() => act(`/admin/returns/${r.id}/cancel`)}>It's not coming back</Button></div>}
-                    </li>
-                  );
-                })}</ul>
+              {o.journey && o.journey.items.some((i) => i.steps.length) ? <JourneyView j={o.journey} />
+                : <p className="text-sm text-ink-mute">None yet.</p>}
+              {can('orders:write') && (o.returns.some((r) => r.status === 'requested') || (o.parcels as Parcel[]).some((p) => p.status === 'returning')) && (
+                <div className="no-print mt-3 flex flex-wrap items-center gap-1.5 border-t border-line pt-3">
+                  <Button size="sm" variant="primary" onClick={() => setReceiving(true)}>↩ Received…</Button>
+                  {o.returns.filter((r) => r.status === 'requested').map((r) => (
+                    <Button key={r.id} size="sm" variant="ghost" onClick={() => confirm('Call off this return? It stays with the customer (any refund planned for when it\'s back is dropped).') && act(`/admin/returns/${r.id}/cancel`)}>
+                      It's not coming back{o.returns.filter((x) => x.status === 'requested').length > 1 ? ` (${r.items.reduce((n, x) => n + x.quantity, 0)} units)` : ''}</Button>
+                  ))}
+                </div>
               )}
-              {o.replaced_by_order_id && !o.returns.some((r) => r.replacement_order_id) && <p className="mt-2 text-sm">Replacement: <Link className="text-brand" to={`/orders/${o.replaced_by_order_id}`}>#{o.replaced_by_display_id}</Link></p>}
             </Card>
           )}
           {o.replaces_order_id && <p className="rounded-lg bg-sky-50 px-3 py-2 text-sm text-sky-800">⇄ An exchange: this order replaces <Link className="font-medium underline" to={`/orders/${o.replaces_order_id}`}>#{o.replaces_display_id}</Link>.</p>}
@@ -215,8 +222,10 @@ export function OrderDetail() {
                 <div><div className="text-[11px] font-semibold uppercase tracking-wider text-ink-mute">Delivery</div>
                   <div className="text-ink-soft">{o.shipping_address}{o.shipping_area ? `, ${o.shipping_area}` : ''}, <b>{o.shipping_district}</b></div>
                   {(() => {
-                    const tb = timingBadge(o.delivery_timing, o.delivery_date);
-                    const canTime = can('orders:write') && !['cancelled', 'completed'].includes(o.status);
+                    // Until it's on its way to them (after that, when to deliver is past deciding).
+                    const before = o.status !== 'cancelled' && ['to_confirm', 'in_production', 'to_pack', 'to_ship', 'courier_booked'].includes(o.stage);
+                    const tb = before ? timingBadge(o.delivery_timing, o.delivery_date) : null;
+                    const canTime = can('orders:write') && before;
                     return (tb || canTime) && <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                       {tb ? <span title={tb.title} className={clsx('rounded-md px-1.5 py-0.5 text-[11px] font-semibold', TIMING_TONE[tb.tone])}>{tb.text}</span> : <span className="text-xs text-ink-mute">When: as usual</span>}
                       {canTime && <button type="button" className="no-print text-xs font-medium text-brand hover:underline" onClick={() => { run.reset(); setModal('timing'); }}>{tb ? 'Change' : 'Set a day'}</button>}
@@ -269,8 +278,12 @@ export function OrderDetail() {
       </div>
       </div>
 
-      <Invoice o={o} />
+      <ReceiveDialog orderId={receiving ? id : null} onClose={() => setReceiving(false)} />
+      <RevertDialog orderId={reverting ? id : null} displayId={o.display_id} onClose={() => setReverting(false)} />
+      <PrintDialog open={printKind !== null} kinds={printKinds} initial={printKind ?? undefined} orders={[fromDetail(o, money.outstanding)]} title={`Order #${o.display_id}`}
+        consignment onClose={() => setPrintKind(null)} />
       <CancelModal open={modal === 'cancel'} onClose={() => setModal(null)} refundable={money.refundable} canRefund={can('orders:refund')} busy={run.isPending} error={run.error}
+        booked={(o.parcels as Parcel[]).filter((p) => p.status === 'packed' && p.consignment_id).map((p) => `${label(p.courier)} (${p.consignment_id})`)}
         onSave={(b) => act(`/admin/orders/${id}/cancel`, b)} />
       <PayModal open={modal === 'pay' || modal === 'refund'} refund={modal === 'refund'} max={modal === 'refund' ? money.refundable : money.outstanding} onClose={() => setModal(null)} busy={run.isPending} error={run.error}
         onSave={(b) => act(`/admin/orders/${id}/${modal === 'refund' ? 'refunds' : 'payments'}`, b)} />
@@ -280,7 +293,8 @@ export function OrderDetail() {
       <ResolveModal order={modal === 'resolve' || modal === 'returns' ? { id: o.id, display_id: o.display_id } : null} mode={modal === 'returns' ? 'returns' : 'resolve'}
         canDelete={can('orders:delete_order')} onClose={() => setModal(null)}
         onDone={(deleted) => { setModal(null); if (deleted) navigate('/orders'); else { qc.invalidateQueries({ queryKey: ['order', id] }); qc.invalidateQueries({ queryKey: ['orders'] }); } }} />
-      <FlagModal open={modal === 'flag'} onClose={() => setModal(null)} onSave={(f) => act(`/admin/orders/${id}/flags`, f)} />
+      <FlagModal open={modal === 'flag'} onClose={() => setModal(null)} resolveNow
+        onSave={(f, now) => run.mutate({ path: `/admin/orders/${id}/flags`, body: f }, { onSuccess: () => { if (now) setModal('resolve'); } })} />
       <HoldModal orders={modal === 'hold' ? [o] : null} onClose={() => setModal(null)} busy={run.isPending} error={run.error} onSave={(reason) => act(`/admin/orders/${id}/hold`, { hold: true, reason })} />
       <DeliveryTimingModal order={modal === 'timing' ? o : null} onClose={() => setModal(null)} busy={run.isPending} error={run.error} onSave={(b) => act(`/admin/orders/${id}/delivery-timing`, b)} />
       <TextModal open={modal === 'production'} title="Production ready" fieldLabel="What did making it cost? (৳)" number onClose={() => setModal(null)}
@@ -295,7 +309,7 @@ const PencilIcon = () => (
 
 const Row = ({ k, v }: { k: ReactNode; v: ReactNode }) => <div className="flex justify-between gap-2"><dt>{k}</dt><dd className="tabular-nums">{v}</dd></div>;
 
-function ParcelRow({ p, items, act, busy }: { p: Parcel; items: Item[]; act: (path: string, body?: unknown) => void; busy: boolean }) {
+function ParcelRow({ p, items, act, busy, onRefused, onLabel, onReceive }: { p: Parcel; items: Item[]; act: (path: string, body?: unknown) => void; busy: boolean; onRefused: () => void; onLabel: () => void; onReceive: () => void }) {
   const [courier, setCourier] = useState('steadfast');
   const can = useCan();
   const w = can('orders:write');
@@ -308,18 +322,19 @@ function ParcelRow({ p, items, act, busy }: { p: Parcel; items: Item[]; act: (pa
         <span className="text-xs text-ink-mute">COD {taka(p.cod_amount)} · fee {taka(p.courier_fee)}</span>
       </div>
       {p.issue && <div className="rounded-md bg-red-50 px-2 py-1 text-red-700">⚠ {p.issue}</div>}
-      <div className="text-xs text-ink-mute">{items.map((i) => i.title).join(', ')} · packed {dateTime(p.packed_at)}{p.shipped_at ? ` · shipped ${dateTime(p.shipped_at)}` : ''}{p.delivered_at ? ` · delivered ${dateTime(p.delivered_at)}` : ''}</div>
+      <div className="text-xs text-ink-mute">{p.items.map((x) => { const i = items.find((y) => y.id === x.order_item_id); return `${x.quantity} × ${i ? i.title + (i.variant_title ? ` · ${i.variant_title}` : '') : 'item'}`; }).join(', ')} · packed {dateTime(p.packed_at)}{p.shipped_at ? ` · shipped ${dateTime(p.shipped_at)}` : ''}{p.delivered_at ? ` · delivered ${dateTime(p.delivered_at)}` : ''}</div>
       {w && <div className="no-print flex flex-wrap gap-2">
         {p.status === 'packed' && !p.consignment_id && <span className="flex gap-1"><Select value={courier} onChange={(e) => setCourier(e.target.value)} className="!w-32 !py-1 !pl-2.5 text-xs">
           <option value="steadfast">Steadfast</option><option value="redx">RedX</option><option value="pathao">Pathao</option></Select>
           <Button size="sm" loading={busy} onClick={() => act(`/admin/parcels/${p.id}/book`, { courier })}>Book courier</Button></span>}
-        {p.actions.includes('ship') && <Button size="sm" onClick={() => act(`/admin/parcels/${p.id}/ship`)}>Mark shipped</Button>}
-        {p.actions.includes('deliver') && <Button size="sm" variant="primary" onClick={() => act(`/admin/parcels/${p.id}/deliver`)}>Mark delivered</Button>}
-        {p.actions.includes('mark_returning') && <Button size="sm" onClick={() => { const r = prompt('Why is it coming back?'); if (r !== null) act(`/admin/parcels/${p.id}/mark_returning`, { reason: r }); }}>Returning</Button>}
-        {p.actions.includes('receive_return') && <>
-          <Button size="sm" variant="primary" onClick={() => act(`/admin/parcels/${p.id}/receive_return`, { then: 'cancel' })}>Received back · cancel order</Button>
-          <Button size="sm" onClick={() => act(`/admin/parcels/${p.id}/receive_return`, { then: 'resend' })}>Received back · send again</Button></>}
-        {p.actions.includes('cancel') && <Button size="sm" variant="ghost" onClick={() => act(`/admin/parcels/${p.id}/cancel`)}>Unpack</Button>}
+        {p.actions.includes('ship') && <Button size="sm" onClick={() => act(`/admin/parcels/${p.id}/ship`)}>Dispatched</Button>}
+        {p.actions.includes('deliver') && <Button size="sm" variant="primary" onClick={() => act(`/admin/parcels/${p.id}/deliver`)}>Delivered</Button>}
+        {/* Not delivered after all: the resolve center (paid something at the door, or nothing; denied ordering). */}
+        {p.status === 'shipped' && <Button size="sm" onClick={onRefused}>Refused or denied…</Button>}
+        {p.actions.includes('receive_return') && <Button size="sm" variant="primary" onClick={onReceive}>Received…</Button>}
+        {(p.status === 'packed' || p.status === 'shipped') && <Button size="sm" onClick={onLabel}><PrinterIcon /> Label</Button>}
+        {p.actions.includes('cancel') && <Button size="sm" variant="ghost" onClick={() => (!p.consignment_id || confirm(`It's booked with ${label(p.courier)} (${p.consignment_id}). Unpacking here doesn't cancel that booking: cancel it in ${label(p.courier)}'s panel too. Unpack?`))
+          && act(`/admin/parcels/${p.id}/cancel`)}>Unpack</Button>}
       </div>}
     </div>
   );
@@ -334,8 +349,11 @@ function Timeline({ events, onNote, canWrite }: { events: Detail['order']['event
         <Input value={t} onChange={(e) => setT(e.target.value)} placeholder="Add a note for the team…" /><Button>Add</Button></form>}
       <ol className="space-y-2 text-sm">
         {[...events].reverse().map((e) => (
-          <li key={e.id} className="flex gap-3"><span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-slate-300" />
-            <span className="flex-1"><span>{say(e)}</span><span className="block text-xs text-ink-mute">{e.actor_name ?? 'system'} · {dateTime(e.at)}</span></span></li>
+          <li key={e.id} className={clsx('flex gap-3', e.reverted_at && 'opacity-50')}>
+            <span className={clsx('mt-1.5 h-2 w-2 shrink-0 rounded-full', e.kind === 'reverted' ? 'bg-amber-400' : 'bg-slate-300')} />
+            <span className="flex-1"><span className={clsx(e.reverted_at && 'line-through decoration-ink-faint')}>{say(e)}</span>
+              {e.reverted_at && <span className="ml-1.5 rounded bg-amber-50 px-1 text-[10px] font-semibold uppercase tracking-wide text-amber-800">reverted</span>}
+              <span className="block text-xs text-ink-mute">{e.actor_name ?? 'system'} · {dateTime(e.at)}</span></span></li>
         ))}
       </ol>
     </Card>
@@ -358,13 +376,15 @@ function DeleteOrder({ id }: { id: string }) {
   );
 }
 
-function CancelModal({ open, onClose, onSave, refundable, canRefund, busy, error }: { open: boolean; onClose: () => void; onSave: (b: unknown) => void; refundable: number; canRefund: boolean; busy: boolean; error: unknown }) {
+function CancelModal({ open, onClose, onSave, refundable, canRefund, busy, error, booked }: { open: boolean; onClose: () => void; onSave: (b: unknown) => void; refundable: number; canRefund: boolean; busy: boolean; error: unknown; booked: string[] }) {
   const [f, setF] = useState({ reason: '', refund: '', method: 'bkash', later: false });
+  useEffect(() => { if (open) setF({ reason: '', refund: '', method: 'bkash', later: false }); }, [open]);
   return (
     <Modal open={open} onClose={onClose} title="Cancel order" footer={<><Button onClick={onClose}>Back</Button><Button variant="danger" loading={busy}
       onClick={() => onSave({ reason: f.reason || null, refund_amount: f.refund ? Number(f.refund) : undefined, refund_method: f.method, refund_later: f.later })}>Cancel order</Button></>}>
       <div className="space-y-3">
         <Field label="Reason"><Input value={f.reason} onChange={(e) => setF({ ...f, reason: e.target.value })} placeholder="Customer changed their mind" /></Field>
+        {booked.length > 0 && <p className="rounded-md bg-red-50 p-2 text-sm text-red-800">It's booked with {booked.join(', ')}. Cancelling here doesn't cancel that booking: cancel it in the courier's panel too, or they'll still come to pick it up.</p>}
         {refundable > 0 && <>
           <p className="rounded-md bg-amber-50 p-2 text-sm text-amber-900">This order holds {taka(refundable)}.</p>
           {canRefund && <div className="grid grid-cols-2 gap-2"><Field label="Refund now"><Input type="number" value={f.refund} onChange={(e) => setF({ ...f, refund: e.target.value })} /></Field>
@@ -378,7 +398,9 @@ function CancelModal({ open, onClose, onSave, refundable, canRefund, busy, error
 }
 
 function PayModal({ open, onClose, onSave, max, refund, busy, error }: { open: boolean; onClose: () => void; onSave: (b: unknown) => void; max: number; refund: boolean; busy: boolean; error: unknown }) {
-  const [f, setF] = useState({ amount: '', method: refund ? 'bkash' : 'bkash', reference: '', note: '' });
+  const [f, setF] = useState({ amount: '', method: 'bkash', reference: '', note: '' });
+  // Fresh each time (a payment's amount must never carry over into a refund).
+  useEffect(() => { if (open) setF({ amount: '', method: 'bkash', reference: '', note: '' }); }, [open, refund]);
   return (
     <Modal open={open} onClose={onClose} title={refund ? 'Record a refund' : 'Record a payment'} footer={<><Button onClick={onClose}>Cancel</Button>
       <Button variant="primary" loading={busy} onClick={() => onSave({ amount: Number(f.amount || max), method: f.method, reference: f.reference || null, note: f.note || null })}>Save</Button></>}>
@@ -415,25 +437,3 @@ function TextModal({ open, title, fieldLabel, onClose, onSave, number }: { open:
   );
 }
 
-// The printable invoice (hidden on screen).
-function Invoice({ o }: { o: Detail['order'] }) {
-  const store = useQuery({ queryKey: ['settings', 'store'], queryFn: () => api<{ store: Record<string, string> }>('/admin/settings/store'), retry: false });
-  const s = store.data?.store ?? {};
-  return (
-    <div className="hidden p-8 text-sm print:block">
-      <div className="flex justify-between"><div><div className="text-xl font-bold">{s.name}</div><div>{s.invoice_phone || s.order_phone}</div><div>{s.invoice_email || s.email}</div><div>{s.invoice_address || s.address}</div></div>
-        <div className="text-right"><div className="text-2xl font-bold">INVOICE</div><div>#{o.display_id}</div><div>{new Date(o.placed_at ?? o.created_at).toLocaleDateString('en-GB')}</div></div></div>
-      <div className="mt-6 grid grid-cols-2 gap-6">
-        <div><b>Bill to</b><br />{o.billing_same_as_shipping
-          ? <>{o.customer_name}, {o.customer_phone}<br />{o.shipping_address}{o.shipping_area ? `, ${o.shipping_area}` : ''}, {o.shipping_district}</>
-          : <>{o.billing_name || o.customer_name}{(o.billing_phone || o.customer_phone) ? `, ${o.billing_phone || o.customer_phone}` : ''}<br />{o.billing_address}{o.billing_area ? `, ${o.billing_area}` : ''}, {o.billing_district}</>}</div>
-        <div><b>Ship to</b><br />{o.customer_name}, {o.customer_phone}<br />{o.shipping_address}{o.shipping_area ? `, ${o.shipping_area}` : ''}, {o.shipping_district}</div>
-      </div>
-      <table className="mt-6 w-full border-collapse"><thead><tr className="border-b text-left"><th className="py-1">Item</th><th>Qty</th><th className="text-right">Price</th><th className="text-right">Amount</th></tr></thead>
-        <tbody>{o.items.map((i) => <tr key={i.id} className="border-b"><td className="py-1">{i.title}{i.variant_title ? ` — ${i.variant_title}` : ''}</td><td>{i.quantity}</td><td className="text-right">{taka(i.unit_price)}</td><td className="text-right">{taka(i.unit_price * i.quantity)}</td></tr>)}</tbody></table>
-      <div className="ml-auto mt-4 w-64 space-y-1"><Row k="Subtotal" v={taka(o.subtotal)} /><Row k="Delivery" v={taka(o.shipping_total)} />{Number(o.discount_total) > 0 && <Row k="Discount" v={`−${taka(o.discount_total)}`} />}
-        <Row k={<b>Total</b>} v={<b>{taka(o.total)}</b>} /><Row k="Paid" v={taka(Number(o.paid_total) - Number(o.refunded_total))} /><Row k={<b>Due</b>} v={<b>{taka(Math.max(0, Number(o.total) - Number(o.paid_total) + Number(o.refunded_total)))}</b>} /></div>
-      <p className="mt-10 text-center text-xs">Thank you for shopping with {s.name}.</p>
-    </div>
-  );
-}

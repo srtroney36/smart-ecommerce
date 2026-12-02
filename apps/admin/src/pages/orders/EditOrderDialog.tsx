@@ -26,7 +26,8 @@ export function EditOrderProvider({ children }: { children: ReactNode }) {
   const [toast, setToast] = useState<string | null>(null);
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 3500);
+    // Longer when it asks for something to be done (a courier to update).
+    const t = setTimeout(() => setToast(null), toast.includes(' too (') ? 8000 : 3500);
     return () => clearTimeout(t);
   }, [toast]);
   const open = useCallback((oid: string) => setId(oid), []);
@@ -45,6 +46,7 @@ export function EditOrderProvider({ children }: { children: ReactNode }) {
 
 type Order = Parameters<typeof orderToDraft>[0] & {
   id: string; display_id: number; stage: string; paid_total: number | string; refunded_total: number | string; total: number | string;
+  parcels?: { status: string; courier: string; consignment_id: string | null }[];
 };
 type Detail = { order: Order; edit_locks?: { items: string | null; details: string | null; correction?: boolean } };
 
@@ -67,7 +69,10 @@ function EditOrderDialog({ id, onClose, onSaved }: { id: string; onClose: () => 
       qc.invalidateQueries({ queryKey: ['orders'] });
       qc.invalidateQueries({ queryKey: ['processing'] });
       const o = detail.order;
-      onSaved(changed.length ? `#${o.display_id} saved: ${editedText(changed)}` : `#${o.display_id}: nothing changed`);
+      // Booked with a courier (or on its way): they have the old details.
+      const booked = (o.parcels ?? []).find((p) => (p.status === 'packed' || p.status === 'shipped') && p.consignment_id);
+      const where = changed.some((f) => ['shipping_address', 'shipping_area', 'shipping_district', 'customer_phone', 'customer_name', 'customer_alt_phone'].includes(f));
+      onSaved(changed.length ? `#${o.display_id} saved: ${editedText(changed)}${booked && where ? ` · update it with ${label(booked.courier)} too (${booked.consignment_id})` : ''}` : `#${o.display_id}: nothing changed`);
       onClose();
     },
   });

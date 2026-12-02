@@ -49,8 +49,9 @@ export async function reserve(tx: Tx, r: { order_item_id: string; order_id: stri
       variant_id: r.variant_id, available: Math.max(0, v.stock_on_hand - v.stock_reserved), requested: r.quantity,
     });
   }
+  // A line already holding some units (part of it went out and came back to go again) holds these too.
   await tx.query(`INSERT INTO stock_reservations (order_item_id, variant_id, order_id, quantity) VALUES ($1, $2, $3, $4)
-    ON CONFLICT (order_item_id) DO NOTHING`, [r.order_item_id, r.variant_id, r.order_id, r.quantity]);
+    ON CONFLICT (order_item_id) DO UPDATE SET quantity = stock_reservations.quantity + EXCLUDED.quantity`, [r.order_item_id, r.variant_id, r.order_id, r.quantity]);
   await tx.query('UPDATE variants SET stock_reserved = stock_reserved + $2 WHERE id = $1', [r.variant_id, r.quantity]);
   return true;
 }
@@ -63,7 +64,7 @@ export async function tryReserve(tx: Tx, r: { order_item_id: string; order_id: s
   if (!v || !v.manage_inventory) return { result: 'untracked' as const, variant: v };
   if (v.stock_on_hand - v.stock_reserved < r.quantity) return { result: 'short' as const, variant: v };
   await tx.query(`INSERT INTO stock_reservations (order_item_id, variant_id, order_id, quantity) VALUES ($1, $2, $3, $4)
-    ON CONFLICT (order_item_id) DO NOTHING`, [r.order_item_id, r.variant_id, r.order_id, r.quantity]);
+    ON CONFLICT (order_item_id) DO UPDATE SET quantity = stock_reservations.quantity + EXCLUDED.quantity`, [r.order_item_id, r.variant_id, r.order_id, r.quantity]);
   await tx.query('UPDATE variants SET stock_reserved = stock_reserved + $2 WHERE id = $1', [r.variant_id, r.quantity]);
   return { result: 'reserved' as const, variant: v };
 }

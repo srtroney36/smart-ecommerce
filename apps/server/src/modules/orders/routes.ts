@@ -5,15 +5,16 @@ import { z } from 'zod';
 import type { Ctx } from '../../context.ts';
 import { badRequest, conflict, forbidden } from '../../lib/errors.ts';
 import { actorOf, can, parse, qBool, qInt, qList, requireStaff, type Actor } from '../../http.ts';
-import { bookParcel } from '../couriers/service.ts';
+import { bookParcel, courierReady } from '../couriers/service.ts';
 import { ISSUES, orderDetail, listOrders, pickList, stageCounts } from './queries.ts';
 import {
-  addFlag, addNote, allocateOrder, loadState, setDeliveryTiming, cancelOrder, cancelReturn, completeOrder, confirmOrder, createOrder, createParcel, createReturn, deleteOrder, editContact,
-  editItems, exchangeOrder, updateOrder, settleOrder, parcelAction, placeOrder, priceOrder, recordPayment, recordRefund, receiveReturn, resolveFlag, runOrderTx, setHold, setProduction,
+  addFlag, addNote, allocateOrder, loadState, setDeliveryTiming, cancelOrder, cancelReturn, completeOrder, confirmOrder, createOrder, createParcel, deleteOrder,
+  updateOrder, settleOrder, parcelAction, placeOrder, priceOrder, recordPayment, recordRefund, receiveReturn, resolveFlag, runOrderTx, setHold, setProduction,
 } from './service.ts';
 import { ORDER_TYPES, PAYMENT_METHODS, SOURCES, STAGES, TRANSACTION_METHODS, remainingToFulfil } from './state.ts';
-import { sendTrackingLink } from './tracking.ts';
+import { sendInvoiceLink, sendTrackingLink } from './tracking.ts';
 import { resolveOrder } from './resolve.ts';
+import { lastStep, revertLast, revertPreview } from './revert.ts';
 import { readPaste } from './paste.ts';
 
 const money = z.number().min(0).max(1e9);
@@ -61,17 +62,22 @@ const List = z.object({
 
 const Pay = z.object({ amount: money.positive(), method: z.enum(TRANSACTION_METHODS), reference: z.string().max(100).nullable().optional(), note: z.string().max(500).nullable().optional() });
 const Lines = z.array(z.object({ order_item_id: z.string(), quantity: z.number().int().min(1) })).max(200);
+// What came back damaged: all of it (true), none (false), or so many of each line.
+const Damaged = z.union([z.boolean(), z.array(z.object({ order_item_id: z.string(), quantity: z.number().int().min(0) })).max(200)]);
 
-export const BULK_ACTIONS = ['allocate', 'settle', 'send_tracking', 'ready', 'receive_return', 'confirm', 'pack', 'book', 'ship', 'deliver', 'cancel', 'hold', 'release_hold', 'note', 'flag', 'resolve_flags'] as const;
+export const BULK_ACTIONS = ['allocate', 'settle', 'send_tracking', 'send_invoice', 'ready', 'receive_return', 'confirm', 'pack', 'book', 'ship', 'deliver', 'cancel', 'hold', 'release_hold', 'note', 'flag', 'resolve_flags', 'revert'] as const;
 const Bulk = z.object({
   action: z.enum(BULK_ACTIONS), ids: z.array(z.string()).min(1).max(100),
   courier: z.string().optional(), reason: z.string().max(500).optional(), text: z.string().max(2000).optional(),
   then: z.enum(['cancel', 'resend']).optional(),
+  // Revert: back to just after these steps (each order's last step before a bulk action), so everything the action did
+  // is undone (packing and booking, say, are two steps); without, each order goes back one step.
+  marks: z.record(z.string(), z.number().int()).optional(),
   flag: z.object({ type: z.string(), note: z.string().max(1000).optional(), follow_up_on: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }).optional(),
 });
 const BULK_PERMISSION: Record<(typeof BULK_ACTIONS)[number], string> = {
-  allocate: 'orders:write', settle: 'orders:write', send_tracking: 'orders:write', ready: 'orders:write', receive_return: 'orders:write', confirm: 'orders:write', pack: 'orders:write', book: 'orders:write', ship: 'orders:write', deliver: 'orders:write', cancel: 'orders:write',
-  hold: 'orders:write', release_hold: 'orders:write', note: 'orders:write', flag: 'orders:write', resolve_flags: 'orders:write',
+  allocate: 'orders:write', settle: 'orders:write', send_tracking: 'orders:write', send_invoice: 'orders:write', ready: 'orders:write', receive_return: 'orders:write', confirm: 'orders:write', pack: 'orders:write', book: 'orders:write', ship: 'orders:write', deliver: 'orders:write', cancel: 'orders:write',
+  hold: 'orders:write', release_hold: 'orders:write', note: 'orders:write', flag: 'orders:write', resolve_flags: 'orders:write', revert: 'orders:write',
 };
 
 export function registerOrderRoutes(app: FastifyInstance, ctx: Ctx) {
@@ -126,22 +132,38 @@ export function registerOrderRoutes(app: FastifyInstance, ctx: Ctx) {
       z.object({ outcome: z.literal('cancel'), note }),
       z.object({ outcome: z.literal('delete'), note }),
       z.object({ outcome: z.literal('delivered'), note, delivery_cost: money, payment: cash.nullable().optional() }),
-      z.object({ outcome: z.literal('send_back'), note, reason: z.enum(['refused', 'denied']), paid: cash.nullable().optional(), block: z.boolean().optional(), keep_advance: z.boolean().optional() }),
-      z.object({ outcome: z.literal('take_back'), note, kind: z.enum(['wrong_item', 'damaged', 'unwanted', 'exchange']), items: Lines,
+      z.object({ outcome: z.literal('handled'), note, how: z.enum(['delivered', 'returned']), cost: money, payment: cash.nullable().optional(), damaged: Damaged.optional() }),
+      z.object({ outcome: z.literal('send_back'), note, reason: z.enum(['refused', 'denied', 'cancelled']), paid: cash.nullable().optional(), block: z.boolean().optional(), keep_advance: z.boolean().optional() }),
+      z.object({ outcome: z.literal('take_back'), note, kind: z.enum(['wrong_item', 'damaged', 'unwanted', 'exchange']),
+        items: z.array(z.object({ order_item_id: z.string(), quantity: z.number().int().min(1), sent_variant_id: z.string().nullable().optional() })).max(200),
+        kept_wrong: z.array(z.object({ order_item_id: z.string(), quantity: z.number().int().min(1), sent_variant_id: z.string() })).max(200).optional(),
+        damaged: Damaged.optional(),
         write_off: z.boolean().optional(), received: z.boolean().optional(), return_cost: money.optional(), customer_pays: money.optional(),
         at_door: z.object({ collected: money }).nullable().optional(), waive: money.optional(),
         remedy: z.enum(['replace', 'refund', 'none']).optional(),
-        replacement: z.object({ items: z.array(Item).min(1).max(50), free: z.boolean(), delivery_charge: money }).nullable().optional(),
+        replacement: z.object({ items: z.array(Item.extend({ replaces_item_id: z.string().nullable().optional() })).min(1).max(50), free: z.boolean(), delivery_charge: money }).nullable().optional(),
+        compensation: cash.nullable().optional(),
         refund: cash.extend({ when: z.enum(['now', 'on_receipt']) }).nullable().optional() }),
       z.object({ outcome: z.literal('compensate'), note, amount: money.positive(), method: z.enum(TRANSACTION_METHODS) }),
     ]), req.body);
     if (b.outcome === 'delete' && !can(req, 'orders:delete_order')) throw forbidden('Deleting orders needs the "delete orders" permission');
-    if ((b.outcome === 'compensate' || (b.outcome === 'take_back' && (b.refund?.amount ?? 0) > 0 && b.remedy !== 'none')) && !can(req, 'orders:refund')) throw forbidden('Refunds need the refund permission');
+    if ((b.outcome === 'compensate' || (b.outcome === 'take_back' && ((b.refund?.amount ?? 0) > 0 || (b.compensation?.amount ?? 0) > 0) && b.remedy !== 'none')) && !can(req, 'orders:refund')) {
+      throw forbidden('Refunds need the refund permission');
+    }
     await runOrderTx(ctx, (tx, emit) => resolveOrder(ctx, tx, id(req), b, actorOf(req), emit));
     return b.outcome === 'delete' ? { deleted: true } : detail(id(req));
   });
   // Send the tracking link by SMS and into the order's chat (when it has one).
   app.post('/admin/orders/:id/send-tracking', W, async (req) => ({ tracking: await sendTrackingLink(ctx, id(req), actorOf(req)) }));
+  // Revert: the order's latest step undone (then the one before, and so on). GET says what it would do; POST does it
+  // (with the step it was shown, so it never undoes something else that happened meanwhile).
+  app.get('/admin/orders/:id/revert', { preHandler: requireStaff('orders:read') }, async (req) => revertPreview(ctx, id(req), can(req, 'orders:refund')));
+  app.post('/admin/orders/:id/revert', W, async (req) => {
+    const b = parse(z.object({ step: z.number().int().optional() }), req.body ?? {});
+    return act(id(req), async (tx, emit) => { await revertLast(tx, id(req), actorOf(req), emit, { step: b.step, canRefund: can(req, 'orders:refund') }); });
+  });
+  // Send the invoice link (the storefront's invoice page) by SMS and into the order's chat.
+  app.post('/admin/orders/:id/send-invoice', W, async (req) => ({ invoice: await sendInvoiceLink(ctx, id(req), actorOf(req)) }));
   app.post('/admin/orders/:id/settle', W, async (req) => {
     const b = parse(z.object({ fees: z.array(z.object({ parcel_id: z.string(), courier_fee: money })).max(20).optional() }), req.body ?? {});
     return act(id(req), (tx, emit) => settleOrder(tx, id(req), b, actorOf(req), emit));
@@ -166,25 +188,11 @@ export function registerOrderRoutes(app: FastifyInstance, ctx: Ctx) {
     const b = parse(z.object({ to: z.enum(['in_production', 'ready']), production_cost: money.optional(), production_freight: money.optional() }), req.body);
     return act(id(req), (tx, emit) => setProduction(tx, id(req), b.to, b, actorOf(req), emit));
   });
-  app.post('/admin/orders/:id/edit', W, async (req) => {
-    const b = parse(z.object({
-      customer_name: z.string().trim().min(1).max(100).optional(), customer_phone: z.string().max(30).optional(), customer_email: z.string().email().nullable().optional(),
-      customer_alt_phone: z.string().max(30).nullable().optional(),
-      shipping_address: z.string().trim().min(3).max(500).optional(), shipping_area: z.string().max(100).nullable().optional(), shipping_district: z.string().max(60).optional(),
-      customer_note: z.string().max(1000).nullable().optional(), shipping_total: money.optional(), production_cost: money.optional(), production_freight: money.optional(),
-      billing: Billing.nullable().optional(),
-    }), req.body);
-    return act(id(req), (tx, emit) => editContact(tx, id(req), b, actorOf(req), emit));
-  });
   app.post('/admin/orders/:id/update', W, async (req) => {
     const b = parse(OrderUpdate, req.body);
     let changed: string[] = [];
     await runOrderTx(ctx, async (tx, emit) => { changed = await updateOrder(tx, id(req), b, actorOf(req), emit); });
     return { ...(await detail(id(req))), changed };
-  });
-  app.post('/admin/orders/:id/items', W, async (req) => {
-    const b = parse(z.object({ items: z.array(Item).min(1).max(100) }), req.body);
-    return act(id(req), (tx, emit) => editItems(tx, id(req), b.items, actorOf(req), emit));
   });
   app.post('/admin/orders/:id/payments', W, async (req) => act(id(req), (tx, emit) => recordPayment(tx, id(req), parse(Pay, req.body), actorOf(req), emit)));
   app.post('/admin/orders/:id/refunds', { preHandler: requireStaff('orders:refund') }, async (req) =>
@@ -195,8 +203,10 @@ export function registerOrderRoutes(app: FastifyInstance, ctx: Ctx) {
   app.post('/admin/orders/:id/parcels', W, async (req) => {
     const b = parse(z.object({ lines: Lines.optional(), courier: z.string().optional(), cod_amount: money.nullable().optional(), courier_fee: money.optional(),
       note: z.string().max(500).nullable().optional(), book: z.boolean().default(false) }), req.body);
+    const booking = b.book && b.courier && b.courier !== 'manual';
+    if (booking) await courierReady(ctx, b.courier!); // not packed for a courier that can't take it
     const pid = await runOrderTx(ctx, (tx, emit) => createParcel(tx, ctx, id(req), b, actorOf(req), emit));
-    if (b.book && b.courier && b.courier !== 'manual') await bookParcel(ctx, pid, b.courier, actorOf(req));
+    if (booking) await bookParcel(ctx, pid, b.courier!, actorOf(req));
     return detail(id(req));
   });
   app.post('/admin/parcels/:id/book', W, async (req) => {
@@ -209,24 +219,16 @@ export function registerOrderRoutes(app: FastifyInstance, ctx: Ctx) {
     const { action } = req.params as { action: string };
     if (!['ship', 'deliver', 'mark_returning', 'receive_return', 'cancel'].includes(action)) throw badRequest('unknown_action');
     const b = parse(z.object({ then: z.enum(['cancel', 'resend']).optional(), reason: z.string().max(500).nullable().optional(),
-      tracking_code: z.string().max(100).nullable().optional(), courier_fee: money.optional() }), req.body);
+      tracking_code: z.string().max(100).nullable().optional(), courier_fee: money.optional(), damaged: Damaged.optional() }), req.body);
     const oid = (await db.query<{ order_id: string }>('SELECT order_id FROM fulfillments WHERE id = $1', [id(req)])).rows[0]?.order_id;
     if (!oid) throw badRequest('unknown_parcel');
     if (b.courier_fee !== undefined) await db.query('UPDATE fulfillments SET courier_fee = $2 WHERE id = $1', [id(req), b.courier_fee]);
     return act(oid, (tx, emit) => parcelAction(tx, id(req), action as 'ship', b, actorOf(req), emit));
   });
 
-  // After sales
-  app.post('/admin/orders/:id/returns', W, async (req) => {
-    const b = parse(z.object({ items: Lines.min(1), reason: z.string().max(500).nullable().optional(), fault: z.enum(['customer', 'shop', 'courier', 'none']).default('none'),
-      return_shipping_cost: money.optional(), customer_paid: money.optional(), note: z.string().max(1000).nullable().optional(),
-      receive_now: z.boolean().default(false), damaged: z.boolean().default(false),
-      refund: z.object({ amount: money, method: z.enum(TRANSACTION_METHODS) }).nullable().optional() }), req.body);
-    if (b.refund?.amount && !can(req, 'orders:refund')) throw forbidden('Refunds need the refund permission');
-    return act(id(req), (tx, emit) => createReturn(tx, id(req), b, actorOf(req), emit).then(() => undefined));
-  });
+  // Goods coming back (a return or an exchange's old goods): arrived, or not coming after all.
   app.post('/admin/returns/:id/receive', W, async (req) => {
-    const b = parse(z.object({ damaged: z.boolean().default(false) }), req.body);
+    const b = parse(z.object({ damaged: Damaged.default(false) }), req.body);
     const oid = (await db.query<{ order_id: string }>('SELECT order_id FROM order_returns WHERE id = $1', [id(req)])).rows[0]?.order_id;
     if (!oid) throw badRequest('unknown_return');
     return act(oid, (tx, emit) => receiveReturn(tx, id(req), b, actorOf(req), emit));
@@ -236,13 +238,6 @@ export function registerOrderRoutes(app: FastifyInstance, ctx: Ctx) {
     if (!oid) throw badRequest('unknown_return');
     return act(oid, (tx, emit) => cancelReturn(tx, id(req), actorOf(req), emit));
   });
-  app.post('/admin/orders/:id/exchange', W, async (req) => {
-    const b = parse(z.object({ items: z.array(Item).min(1).max(50), fault: z.enum(['customer', 'shop', 'courier', 'none']), charge_delivery: z.boolean().optional(),
-      note: z.string().max(1000).nullable().optional(), return_items: Lines.optional() }), req.body);
-    const repl = await runOrderTx(ctx, (tx, emit) => exchangeOrder(tx, id(req), b, actorOf(req), emit));
-    return { ...(await detail(id(req))), replacement: repl };
-  });
-
   // Order care
   app.post('/admin/orders/:id/flags', W, async (req) => {
     const b = parse(z.object({ type: z.string().min(1).max(40), note: z.string().max(1000).nullable().optional(), follow_up_on: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional() }), req.body);
@@ -270,11 +265,13 @@ export function registerOrderRoutes(app: FastifyInstance, ctx: Ctx) {
     const b = parse(Bulk, req.body);
     if (!can(req, BULK_PERMISSION[b.action])) throw forbidden();
     const actor = actorOf(req);
-    const results: { id: string; ok: boolean; error?: string; message?: string }[] = [];
+    const results: { id: string; ok: boolean; error?: string; message?: string; mark?: number }[] = [];
+    const lastStepId = async (oid: string) => (await db.query<{ n: number }>('SELECT COALESCE(max(id), 0)::int AS n FROM order_steps WHERE order_id = $1', [oid])).rows[0].n;
     for (const oid of [...new Set(b.ids)]) {
       try {
-        await runBulkOne(ctx, b, oid, actor);
-        results.push({ id: oid, ok: true });
+        const mark = await lastStepId(oid); // what Revert goes back to, to undo all this did
+        await runBulkOne(ctx, b, oid, actor, can(req, 'orders:refund'));
+        results.push({ id: oid, ok: true, mark });
       } catch (e) {
         results.push({ id: oid, ok: false, error: (e as { code?: string }).code ?? 'error', message: (e as Error).message });
       }
@@ -285,7 +282,7 @@ export function registerOrderRoutes(app: FastifyInstance, ctx: Ctx) {
   });
 }
 
-async function runBulkOne(ctx: Ctx, b: z.infer<typeof Bulk>, oid: string, actor: Actor) {
+async function runBulkOne(ctx: Ctx, b: z.infer<typeof Bulk>, oid: string, actor: Actor, canRefund: boolean) {
   const openParcels = async (status: string) => (await ctx.db.query<{ id: string }>('SELECT id FROM fulfillments WHERE order_id = $1 AND status = $2', [oid, status])).rows;
   switch (b.action) {
     case 'allocate': return runOrderTx(ctx, (tx, emit) => allocateOrder(tx, oid, actor, emit));
@@ -305,12 +302,23 @@ async function runBulkOne(ctx: Ctx, b: z.infer<typeof Bulk>, oid: string, actor:
       if (!r.sent) throw conflict('not_sent', r.message);
       return;
     }
+    case 'send_invoice': {
+      const r = await sendInvoiceLink(ctx, oid, actor);
+      if (!r.sent) throw conflict('not_sent', r.message);
+      return;
+    }
     case 'settle': return runOrderTx(ctx, (tx, emit) => settleOrder(tx, oid, {}, actor, emit));
     case 'confirm': return runOrderTx(ctx, (tx, emit) => confirmOrder(tx, oid, actor, emit));
     case 'pack': {
       const courier = b.courier ?? (await ctx.settings.get('couriers')).default;
+      if (courier !== 'manual') await courierReady(ctx, courier); // not packed for a courier that can't take it
       const pid = await runOrderTx(ctx, (tx, emit) => createParcel(tx, ctx, oid, { courier }, actor, emit));
-      if (courier !== 'manual') await bookParcel(ctx, pid, courier, actor);
+      // Packed either way; a failed booking leaves it in Packed to book again (and says so).
+      if (courier !== 'manual') {
+        await bookParcel(ctx, pid, courier, actor).catch((e: Error & { code?: string }) => {
+          throw conflict(e.code ?? 'booking_failed', `Packed, but the booking failed: ${e.message}. It's in Packed: book it again from there.`);
+        });
+      }
       return;
     }
     case 'book': {
@@ -343,9 +351,17 @@ async function runBulkOne(ctx: Ctx, b: z.infer<typeof Bulk>, oid: string, actor:
       if (!b.flag) throw badRequest('missing_flag');
       return runOrderTx(ctx, (tx, emit) => addFlag(tx, oid, b.flag!, actor, emit).then(() => undefined));
     }
+    // Each order's latest step undone.
+    case 'revert': return runOrderTx(ctx, async (tx, emit) => {
+      const mark = b.marks?.[oid];
+      if (mark === undefined) return void await revertLast(tx, oid, actor, emit, { canRefund });
+      // Down to the mark: every step after it, in one go (undone whole, or not at all); never a step from before it.
+      if (((await lastStep(tx, oid))?.id ?? 0) <= mark) throw conflict('nothing_to_revert', 'Nothing it did is left to revert');
+      while (((await lastStep(tx, oid))?.id ?? 0) > mark) await revertLast(tx, oid, actor, emit, { canRefund });
+    });
     case 'resolve_flags': {
       const flags = (await ctx.db.query<{ id: string }>(`SELECT id FROM order_flags WHERE order_id = $1 AND status = 'open'`, [oid])).rows;
-      for (const f of flags) await runOrderTx(ctx, (tx, emit) => resolveFlag(tx, f.id, true, b.text ?? null, actor, emit));
+      for (const f of flags) await runOrderTx(ctx, (tx, emit) => resolveFlag(tx, f.id, true, b.text?.trim() || 'Resolved', actor, emit));
     }
   }
 }
